@@ -3,7 +3,9 @@ import { TimelineCompiler } from "./timeline-compiler";
 import type { ConvexTimelineBlock } from "./types/timeline";
 import type { Id } from "../../convex/_generated/dataModel";
 
-function makeVideoBlock(overrides: Partial<ConvexTimelineBlock> = {}): ConvexTimelineBlock {
+function makeVideoBlock(
+	overrides: Partial<ConvexTimelineBlock> = {},
+): ConvexTimelineBlock {
 	return {
 		_id: "video1" as Id<"timeline_blocks">,
 		_creationTime: 0,
@@ -77,6 +79,21 @@ describe("TimelineCompiler playback bounds", () => {
 		]);
 		expect(compiler.getPlaybackEndMs()).toBe(5000);
 		expect(compiler.getTotalDuration()).toBe(5000);
+	});
+
+	it("keeps a gap inside the playback duration with no active video", () => {
+		const compiler = new TimelineCompiler([
+			makeVideoBlock({ durationMs: 1000 }),
+			makeVideoBlock({
+				_id: "video2" as Id<"timeline_blocks">,
+				startMs: 3000,
+				durationMs: 1000,
+			}),
+		]);
+		expect(compiler.getActiveVideoBlock(1500)).toBeNull();
+		expect(compiler.getNextVideoBlock(1500)?.visibleStart).toBe(3000);
+		expect(compiler.getPlaybackEndMs()).toBe(4000);
+		expect(compiler.getTotalDuration()).toBe(4000);
 	});
 
 	it("clamps inAssetTime inside trim window", () => {
