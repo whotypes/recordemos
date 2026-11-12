@@ -19,7 +19,7 @@
     "noUncheckedSideEffectImports": true,
     "paths": {
       "@/*": ["./src/*"],
-      "convex/_generated/api": ["./convex/_generated/api.js"],
+      "convex/_generated/api": ["./convex/_generated/api.d.ts"],
       "convex/_generated/dataModel": ["./convex/_generated/dataModel.d.ts"]
     }
   }
