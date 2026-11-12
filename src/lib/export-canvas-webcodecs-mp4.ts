@@ -1,11 +1,17 @@
-import { ArrayBufferTarget, Muxer } from "mp4-muxer";
+import {
+	BufferTarget,
+	EncodedPacket,
+	EncodedVideoPacketSource,
+	Mp4OutputFormat,
+	Output,
+} from "mediabunny";
 
 const US_PER_SEC = 1_000_000;
 
 export type CanvasFrameRenderer = (timelineMs: number) => Promise<void>;
 
 /**
- * H.264 + MP4 via WebCodecs + mp4-muxer. Frame timestamps follow the export timeline
+ * H.264 + MP4 via WebCodecs + Mediabunny. Frame timestamps follow the export timeline
  * (fixed fps), not wall-clock time — unlike MediaRecorder + canvas.captureStream(0) +
  * requestFrame(), which stretches duration when seeks/rendering are slow.
  */
@@ -97,32 +103,26 @@ export async function encodeCanvasTimelineToMp4(params: {
 		encoderConfig,
 	} = params;
 
-	const width = encoderConfig.width ?? canvas.width;
-	const height = encoderConfig.height ?? canvas.height;
-
 	const totalFrames = Math.max(
 		1,
 		Math.ceil((totalDurationMs / 1000) * fps - 1e-9),
 	);
 
-	const target = new ArrayBufferTarget();
-	const muxer = new Muxer({
+	const target = new BufferTarget();
+	const output = new Output({
+		format: new Mp4OutputFormat({ fastStart: "reserve" }),
 		target,
-		video: {
-			codec: "avc",
-			width,
-			height,
-			frameRate: fps,
-		},
-		fastStart: {
-			expectedVideoChunks: totalFrames,
-		},
-		firstTimestampBehavior: "strict",
 	});
+	const videoSource = new EncodedVideoPacketSource("avc");
+	output.addVideoTrack(videoSource, { frameRate: fps });
+	await output.start();
 
+	let writeChain: Promise<void> = Promise.resolve();
 	const encoder = new VideoEncoder({
 		output: (chunk, meta) => {
-			muxer.addVideoChunk(chunk, meta);
+			writeChain = writeChain.then(() =>
+				videoSource.add(EncodedPacket.fromEncodedChunk(chunk), meta),
+			);
 		},
 		error: (e) => {
 			console.error("[export] VideoEncoder error", e);
@@ -161,6 +161,7 @@ export async function encodeCanvasTimelineToMp4(params: {
 		}
 
 		await encoder.flush();
+		await writeChain;
 	} finally {
 		try {
 			encoder.close();
@@ -169,6 +170,9 @@ export async function encodeCanvasTimelineToMp4(params: {
 		}
 	}
 
-	muxer.finalize();
+	await output.finalize();
+	if (!target.buffer) {
+		throw new Error("MP4 export produced an empty file");
+	}
 	return target.buffer;
 }

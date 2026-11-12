@@ -17,6 +17,7 @@ interface LocalTimelineState {
   initializeLocalTimeline: (videoDuration: number) => void
   addLocalBlock: (block: Omit<ConvexTimelineBlock, "_id" | "_creationTime" | "projectId">) => string
   updateLocalBlock: (blockId: string, updates: Partial<ConvexTimelineBlock>) => void
+  replaceLocalBlocks: (blocks: ConvexTimelineBlock[]) => void
   removeLocalBlock: (blockId: string) => void
   clearLocalTimeline: () => void
   getLocalBlock: (blockId: string) => ConvexTimelineBlock | undefined
@@ -29,11 +30,8 @@ export const useLocalTimelineStore = create<LocalTimelineState>((set, get) => ({
   localBlocks: [],
   localTracks: [],
 
+  // starts a fresh timeline for a newly loaded video, replacing any previous one
   initializeLocalTimeline: (videoDuration: number) => {
-    if (get().localBlocks.length > 0) {
-      return
-    }
-
     // create default tracks
     const tracks: LocalTimelineTrack[] = [
       { id: "local_track_video", kind: "video", order: 0 },
@@ -49,7 +47,7 @@ export const useLocalTimelineStore = create<LocalTimelineState>((set, get) => ({
       trackId: "local_track_video" as Id<"timeline_tracks">,
       blockType: "video",
       startMs: 0,
-      durationMs: videoDuration * 1000,
+      durationMs: Math.round(videoDuration * 1000),
       trimStartMs: 0,
       trimEndMs: 0,
       zIndex: 0,
@@ -93,6 +91,10 @@ export const useLocalTimelineStore = create<LocalTimelineState>((set, get) => ({
         block._id === blockId ? { ...block, ...updates } : block
       ),
     }))
+  },
+
+  replaceLocalBlocks: (blocks) => {
+    set({ localBlocks: blocks })
   },
 
   removeLocalBlock: (blockId) => {

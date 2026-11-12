@@ -1,5 +1,5 @@
 import { create } from "zustand"
-import { clampPlayheadMs, syncPlaybackEndMs } from "./playback-bounds"
+import { syncPlaybackEndMs } from "./playback-bounds"
 import { usePlayheadStore } from "./playhead-store"
 import { TimelineCompiler } from "./timeline-compiler"
 import { useTimelineDurationStore } from "./timeline-duration-store"

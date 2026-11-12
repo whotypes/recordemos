@@ -6,19 +6,16 @@ export function seekPreviewVideo(
 	video: HTMLVideoElement | null,
 	timeMs: number,
 ): void {
-	if (!video || video.readyState < 2) return;
+	if (!video || video.readyState < HTMLMediaElement.HAVE_METADATA) return;
 
 	const compiler = useCompositionStore.getState().compiler;
 	const activeVideo = compiler?.getActiveVideoBlock(timeMs);
+	// nothing plays here (gap or past the end), so the preview is hidden anyway
+	if (!activeVideo) return;
 
-	let targetTime = timeMs / 1000;
-	if (activeVideo) {
-		targetTime = activeVideo.inAssetTime / 1000;
-		const trimStart = activeVideo.block.trimStartMs || 0;
-		const maxAssetSec =
-			(trimStart + activeVideo.block.durationMs) / 1000 - 0.001;
-		targetTime = Math.min(targetTime, maxAssetSec);
-	}
+	const trimStart = activeVideo.block.trimStartMs || 0;
+	const maxAssetSec = (trimStart + activeVideo.block.durationMs) / 1000 - 0.001;
+	let targetTime = Math.min(activeVideo.inAssetTime / 1000, maxAssetSec);
 
 	if (isValidDuration(video.duration)) {
 		targetTime = Math.max(0, Math.min(targetTime, video.duration - 0.001));

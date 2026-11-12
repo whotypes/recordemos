@@ -1,30 +1,62 @@
 import { useCompositionStore } from "@/lib/composition-store";
 import { useLocalTimelineStore } from "@/lib/local-timeline-store";
-import { useTimelineBlocksStore } from "@/lib/timeline-blocks-store";
-import { BlockData, convexBlockToTimelineBlock } from "@/lib/types/timeline";
-import { getSessionMode, isLocalTimelineMode } from "@/lib/session-mode";
 import { usePlayheadStore } from "@/lib/playhead-store";
+import { getSessionMode, isLocalTimelineMode } from "@/lib/session-mode";
+import { useTimelineBlocksStore } from "@/lib/timeline-blocks-store";
+import {
+	type BlockTimingPatch,
+	applyVideoTiming,
+	diffBlockTimings,
+	getContentEndMs,
+	getVideoClips,
+	MIN_OVERLAY_DURATION_MS,
+	MIN_CLIP_DURATION_MS,
+	relocateVideoClip,
+	removeBlockAndRipple,
+} from "@/lib/timeline-ripple";
+import {
+	computeValidGaps,
+	constrainToValidGaps,
+} from "@/lib/timeline-gap-solver";
+import {
+	type BlockData,
+	type ConvexTimelineBlock,
+	type TimelineBlockMetadata,
+	convexBlockToTimelineBlock,
+} from "@/lib/types/timeline";
+import { isValidDuration } from "@/lib/video-metadata";
 import { useVideoPlayerStore } from "@/lib/video-player-store";
 import { useAuth } from "@clerk/tanstack-react-start";
 import { useMutation, useQuery } from "convex/react";
 import { useCallback, useEffect, useMemo } from "react";
+import { toast } from "sonner";
 import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 
+const NEW_OVERLAY_DURATION_MS = 1500;
+
+export type OverlayBlockType = "zoom" | "pan";
+
+const EMPTY_BLOCKS: ConvexTimelineBlock[] = [];
+
+const toBlockId = (blockId: string) => blockId as Id<"timeline_blocks">;
+
 export const useTimelineBlocks = (
 	projectId: Id<"projects"> | null,
-	_videoDuration: number,
-	currentTime: number,
 	selectedBlock: string | null,
 	setSelectedBlock: (id: string | null) => void,
-	onVideoBlockDelete?: () => void,
+	onLastVideoClipDelete?: () => void,
 ) => {
 	const { setCurrentProjectId } = useTimelineBlocksStore();
-	const { updateBlocks } = useCompositionStore();
+	const updateBlocks = useCompositionStore((state) => state.updateBlocks);
 	const { isSignedIn } = useAuth();
 	const cloudUploadEnabled = useVideoPlayerStore(
 		(state) => state.cloudUploadEnabled,
 	);
+	const videoDuration = useVideoPlayerStore((state) => state.videoDuration);
+	const mediaDurationMs = isValidDuration(videoDuration)
+		? Math.round(videoDuration * 1000)
+		: 0;
 
 	const sessionMode = getSessionMode({
 		isSignedIn: !!isSignedIn,
@@ -33,14 +65,12 @@ export const useTimelineBlocks = (
 	});
 	const isLocalMode = isLocalTimelineMode(sessionMode);
 
-	// local timeline state
-	const {
-		localBlocks,
-		localTracks,
-		addLocalBlock,
-		updateLocalBlock,
-		removeLocalBlock,
-	} = useLocalTimelineStore();
+	const localBlocks = useLocalTimelineStore((state) => state.localBlocks);
+	const localTracks = useLocalTimelineStore((state) => state.localTracks);
+	const replaceLocalBlocks = useLocalTimelineStore(
+		(state) => state.replaceLocalBlocks,
+	);
+	const addLocalBlock = useLocalTimelineStore((state) => state.addLocalBlock);
 
 	useEffect(() => {
 		setCurrentProjectId(projectId);
@@ -57,51 +87,77 @@ export const useTimelineBlocks = (
 	);
 
 	const createBlock = useMutation(api.timeline_blocks.create);
-	const updatePosition = useMutation(api.timeline_blocks.updatePosition);
-	const updateSize = useMutation(api.timeline_blocks.updateSize);
-	const updateTrim = useMutation(api.timeline_blocks.updateTrim);
 	const updateMetadata = useMutation(api.timeline_blocks.updateMetadata);
-	const removeBlock = useMutation(api.timeline_blocks.remove);
 	const duplicateBlock = useMutation(api.timeline_blocks.duplicate);
+	const splitBlock = useMutation(api.timeline_blocks.split);
 	const initializeTracks = useMutation(
 		api.timeline_tracks.initializeDefaultTracks,
 	);
+	const batchUpdate = useMutation(
+		api.timeline_blocks.batchUpdate,
+	).withOptimisticUpdate((localStore, args) => {
+		if (!projectId) return;
+		const current = localStore.getQuery(api.timeline_blocks.list, {
+			projectId,
+		});
+		if (!current) return;
+		const updates = new Map(args.updates.map((u) => [u.blockId, u]));
+		localStore.setQuery(
+			api.timeline_blocks.list,
+			{ projectId },
+			current.map((block) => {
+				const update = updates.get(block._id);
+				if (!update) return block;
+				return {
+					...block,
+					startMs: update.startMs ?? block.startMs,
+					durationMs: update.durationMs ?? block.durationMs,
+					trimStartMs: update.trimStartMs ?? block.trimStartMs,
+					trimEndMs: update.trimEndMs ?? block.trimEndMs,
+				};
+			}),
+		);
+	});
+	const removeBlock = useMutation(
+		api.timeline_blocks.remove,
+	).withOptimisticUpdate((localStore, args) => {
+		if (!projectId) return;
+		const current = localStore.getQuery(api.timeline_blocks.list, {
+			projectId,
+		});
+		if (!current) return;
+		const next = args.ripple
+			? removeBlockAndRipple(current, args.blockId)
+			: current.filter((block) => block._id !== args.blockId);
+		localStore.setQuery(api.timeline_blocks.list, { projectId }, next);
+	});
+
+	const sourceBlocks: ConvexTimelineBlock[] = isLocalMode
+		? localBlocks
+		: (convexBlocks ?? EMPTY_BLOCKS);
 
 	const trackMap = useMemo(() => {
-		if (isLocalMode) {
-			const map = new Map<string, number>();
-			localTracks.forEach((track) => {
-				map.set(track.id, track.order);
-			});
-			return map;
-		}
-
-		if (!tracks) return new Map<string, number>();
 		const map = new Map<string, number>();
-		tracks.forEach((track) => {
-			map.set(track._id, track.order);
-		});
+		if (isLocalMode) {
+			for (const track of localTracks) map.set(track.id, track.order);
+		} else {
+			for (const track of tracks ?? []) map.set(track._id, track.order);
+		}
 		return map;
 	}, [isLocalMode, localTracks, tracks]);
 
 	const blocks = useMemo(() => {
-		if (isLocalMode) {
-			return localBlocks.map((block) =>
-				convexBlockToTimelineBlock(block, trackMap.get(block.trackId) ?? 0),
-			);
-		}
-
-		if (!convexBlocks || !tracks) return [];
-		return convexBlocks.map((block) =>
+		if (!isLocalMode && !tracks) return [];
+		return sourceBlocks.map((block) =>
 			convexBlockToTimelineBlock(block, trackMap.get(block.trackId) ?? 0),
 		);
-	}, [isLocalMode, localBlocks, convexBlocks, tracks, trackMap]);
+	}, [isLocalMode, sourceBlocks, tracks, trackMap]);
 
-	const overlayTrack = useMemo(() => {
+	const overlayTrackId = useMemo(() => {
 		if (isLocalMode) {
-			return localTracks.find((t) => t.kind === "overlay");
+			return localTracks.find((t) => t.kind === "overlay")?.id;
 		}
-		return tracks?.find((t) => t.kind === "overlay");
+		return tracks?.find((t) => t.kind === "overlay")?._id;
 	}, [isLocalMode, localTracks, tracks]);
 
 	useEffect(() => {
@@ -110,504 +166,401 @@ export const useTimelineBlocks = (
 		}
 	}, [projectId, isLocalMode, tracks, initializeTracks]);
 
-	// Update composition store when blocks change
 	useEffect(() => {
-		if (isLocalMode) {
-			updateBlocks(localBlocks);
-		} else if (convexBlocks) {
-			updateBlocks(convexBlocks);
-		}
-	}, [isLocalMode, localBlocks, convexBlocks, updateBlocks]);
+		if (isLocalMode || convexBlocks) updateBlocks(sourceBlocks);
+	}, [isLocalMode, convexBlocks, sourceBlocks, updateBlocks]);
 
-	const handleBlockDragEnd = useCallback(
-		async (blockId: string, newStart: number) => {
-			const block = blocks.find((b) => b.id === blockId);
+	/** Show an in-progress edit in the preview without persisting it. */
+	const previewBlock = useCallback(
+		(blockId: string, patch: BlockTimingPatch) => {
+			const target = sourceBlocks.find((block) => block._id === blockId);
+			if (!target) return;
+			if (target.blockType === "video") {
+				updateBlocks(
+					applyVideoTiming(sourceBlocks, blockId, patch, mediaDurationMs),
+				);
+				return;
+			}
+			// Overlay edits do not ripple the video track.
+			updateBlocks([
+				...sourceBlocks.filter((block) => block._id !== blockId),
+				{ ...target, ...patch },
+			]);
+		},
+		[sourceBlocks, mediaDurationMs, updateBlocks],
+	);
+
+	const cancelPreview = useCallback(() => {
+		updateBlocks(sourceBlocks);
+	}, [sourceBlocks, updateBlocks]);
+
+	const previewTimeline = useCallback(
+		(next: ConvexTimelineBlock[]) => {
+			updateBlocks(next);
+		},
+		[updateBlocks],
+	);
+
+	const commitBlocks = useCallback(
+		async (next: ConvexTimelineBlock[]) => {
+			updateBlocks(next);
+			if (isLocalMode) {
+				replaceLocalBlocks(next);
+				return true;
+			}
+			const updates = diffBlockTimings(sourceBlocks, next);
+			if (updates.length === 0) return true;
+			try {
+				await batchUpdate({ updates });
+				return true;
+			} catch (error) {
+				console.error("Timeline update failed:", error);
+				toast.error("Couldn't save that timeline change");
+				updateBlocks(sourceBlocks);
+				return false;
+			}
+		},
+		[isLocalMode, sourceBlocks, updateBlocks, replaceLocalBlocks, batchUpdate],
+	);
+
+	const trimVideoClip = useCallback(
+		async (blockId: string, trim: BlockTimingPatch) => {
+			const next = applyVideoTiming(
+				sourceBlocks,
+				blockId,
+				trim,
+				mediaDurationMs,
+			);
+			const saved = await commitBlocks(next);
+			if (!saved) return null;
+			return next.find((block) => block._id === blockId) ?? null;
+		},
+		[sourceBlocks, mediaDurationMs, commitBlocks],
+	);
+
+	const moveVideoClip = useCallback(
+		async (blockId: string, desiredStartMs: number, ripple = false) => {
+			const next = relocateVideoClip(
+				sourceBlocks,
+				blockId,
+				desiredStartMs,
+				ripple,
+			);
+			const saved = await commitBlocks(next);
+			if (!saved) return null;
+			return next.find((block) => block._id === blockId) ?? null;
+		},
+		[sourceBlocks, commitBlocks],
+	);
+
+	const setOverlayTiming = useCallback(
+		async (blockId: string, startMs: number, durationMs: number) => {
+			await commitBlocks(
+				sourceBlocks.map((block) =>
+					block._id === blockId
+						? {
+								...block,
+								startMs: Math.round(startMs),
+								durationMs: Math.round(durationMs),
+							}
+						: block,
+				),
+			);
+		},
+		[sourceBlocks, commitBlocks],
+	);
+
+	const deleteBlock = useCallback(
+		async (blockId: string, ripple = false) => {
+			const block = sourceBlocks.find((b) => b._id === blockId);
 			if (!block) return;
 
-			const blocksOnSameTrack = blocks.filter(
-				(b) => b.id !== blockId && b.track === block.track,
-			);
+			if (selectedBlock === blockId) setSelectedBlock(null);
 
-			let adjustedStart = newStart;
-			const blockEnd = newStart + block.duration;
+			const isLastVideoClip =
+				block.blockType === "video" && getVideoClips(sourceBlocks).length === 1;
 
-			for (const otherBlock of blocksOnSameTrack) {
-				const otherEnd = otherBlock.start + otherBlock.duration;
-
-				if (newStart < otherEnd && blockEnd > otherBlock.start) {
-					if (newStart < otherBlock.start) {
-						adjustedStart = Math.max(0, otherBlock.start - block.duration);
-					} else {
-						adjustedStart = otherEnd;
-					}
-				}
-			}
-
-			// only constrain to non-negative start - allow extending beyond current duration
-			adjustedStart = Math.max(0, adjustedStart);
-
+			const next = ripple
+				? removeBlockAndRipple(sourceBlocks, blockId)
+				: sourceBlocks.filter((candidate) => candidate._id !== blockId);
+			updateBlocks(next);
 			if (isLocalMode) {
-				updateLocalBlock(blockId, {
-					startMs: Math.round(adjustedStart * 1000),
-				});
-			} else {
-				await updatePosition({
-					blockId: blockId as Id<"timeline_blocks">,
-					startMs: Math.round(adjustedStart * 1000),
-				});
+				replaceLocalBlocks(next);
+				if (isLastVideoClip) onLastVideoClipDelete?.();
+				return;
 			}
-		},
-		[blocks, isLocalMode, updateLocalBlock, updatePosition],
-	);
-
-	const handleBlockDragPreview = useCallback(
-		(blockId: string, newStart: number) => {
-			const sourceBlocks = isLocalMode ? localBlocks : convexBlocks;
-			if (!sourceBlocks) return;
-
-			const previewBlocks = sourceBlocks.map((block) =>
-				block._id === (blockId as Id<"timeline_blocks">)
-					? {
-							...block,
-							startMs: Math.round(newStart * 1000),
-						}
-					: block,
-			);
-
-			updateBlocks(previewBlocks);
-		},
-		[isLocalMode, localBlocks, convexBlocks, updateBlocks],
-	);
-
-	const handleBlockResizeStart = useCallback(
-		(_blockId: string, _side: "left" | "right") => {
-			// track which side is being resized if needed
-		},
-		[],
-	);
-
-	const handleBlockResizeEnd = useCallback(
-		async (blockId: string, newStart: number, newDuration: number) => {
-			const block = blocks.find((b) => b.id === blockId);
-			if (!block || block.type === "video") return;
-
-			const blocksOnSameTrack = blocks.filter(
-				(b) => b.id !== blockId && b.track === block.track,
-			);
-
-			let adjustedStart = newStart;
-			let adjustedDuration = newDuration;
-			const blockEnd = newStart + newDuration;
-
-			for (const otherBlock of blocksOnSameTrack) {
-				const otherEnd = otherBlock.start + otherBlock.duration;
-
-				if (newStart < otherEnd && blockEnd > otherBlock.start) {
-					if (newStart < block.start) {
-						adjustedStart = Math.max(0, otherBlock.start - newDuration);
-						adjustedDuration = block.start + block.duration - adjustedStart;
-					} else {
-						adjustedDuration = Math.max(0.2, otherBlock.start - newStart);
-					}
-				}
-			}
-
-			adjustedStart = Math.max(0, adjustedStart);
-			// only enforce minimum duration - allow extending beyond current timeline duration
-			adjustedDuration = Math.max(0.2, adjustedDuration);
-
-			if (isLocalMode) {
-				updateLocalBlock(blockId, {
-					startMs: Math.round(adjustedStart * 1000),
-					durationMs: Math.round(adjustedDuration * 1000),
-				});
-			} else {
-				await updateSize({
-					blockId: blockId as Id<"timeline_blocks">,
-					startMs: Math.round(adjustedStart * 1000),
-					durationMs: Math.round(adjustedDuration * 1000),
-				});
-			}
-		},
-		[blocks, isLocalMode, updateLocalBlock, updateSize],
-	);
-
-	const handleBlockResizePreview = useCallback(
-		(blockId: string, newStart: number, newDuration: number) => {
-			const sourceBlocks = isLocalMode ? localBlocks : convexBlocks;
-			if (!sourceBlocks) return;
-
-			const previewBlocks = sourceBlocks.map((block) =>
-				block._id === (blockId as Id<"timeline_blocks">)
-					? {
-							...block,
-							startMs: Math.round(newStart * 1000),
-							durationMs: Math.round(newDuration * 1000),
-						}
-					: block,
-			);
-
-			updateBlocks(previewBlocks);
-		},
-		[isLocalMode, localBlocks, convexBlocks, updateBlocks],
-	);
-
-	const handleBlockDelete = useCallback(
-		async (blockId: string) => {
-			const block = blocks.find((b) => b.id === blockId);
-			if (!block) return;
-
-			if (block.type === "video" && onVideoBlockDelete) {
-				onVideoBlockDelete();
-			}
-
-			if (isLocalMode) {
-				removeLocalBlock(blockId);
-			} else {
-				await removeBlock({ blockId: blockId as Id<"timeline_blocks"> });
-			}
-
-			if (selectedBlock === blockId) {
-				setSelectedBlock(null);
-			}
+			await removeBlock({ blockId: toBlockId(blockId), ripple });
+			if (isLastVideoClip) onLastVideoClipDelete?.();
 		},
 		[
-			blocks,
-			isLocalMode,
-			removeLocalBlock,
-			removeBlock,
+			sourceBlocks,
 			selectedBlock,
 			setSelectedBlock,
-			onVideoBlockDelete,
+			onLastVideoClipDelete,
+			updateBlocks,
+			isLocalMode,
+			replaceLocalBlocks,
+			removeBlock,
 		],
 	);
 
-	const handleBlockDuplicate = useCallback(
-		async (blockId: string) => {
-			const block = blocks.find((b) => b.id === blockId);
-			if (!block || block.type === "video") return;
-
-			// place duplicate right after the original block with a small gap
-			const newStart = block.start + block.duration + 0.2;
-
-			if (isLocalMode) {
-				const sourceBlock = useLocalTimelineStore
-					.getState()
-					.getLocalBlock(blockId);
-				if (sourceBlock) {
-					addLocalBlock({
-						...sourceBlock,
-						startMs: Math.round(newStart * 1000),
-					});
-				}
-			} else {
-				await duplicateBlock({
-					blockId: blockId as Id<"timeline_blocks">,
-					newStartMs: Math.round(newStart * 1000),
-				});
-			}
+	/** Free spot for `durationMs` on the block type's lane nearest to `desiredStartMs`. */
+	const findOverlaySlot = useCallback(
+		(
+			blockType: ConvexTimelineBlock["blockType"],
+			desiredStartMs: number,
+			durationMs: number,
+		) => {
+			const laneEndMs = Math.max(getContentEndMs(sourceBlocks), durationMs);
+			const lane = sourceBlocks
+				.filter((b) => b.blockType === blockType)
+				.map((b) => ({
+					id: b._id,
+					start: b.startMs / 1000,
+					duration: b.durationMs / 1000,
+				}));
+			const gaps = computeValidGaps(
+				lane,
+				laneEndMs / 1000,
+				durationMs / 1000,
+				0,
+			);
+			const start = constrainToValidGaps(
+				desiredStartMs / 1000,
+				durationMs / 1000,
+				gaps,
+			);
+			return start === null ? null : Math.round(start * 1000);
 		},
-		[blocks, isLocalMode, addLocalBlock, duplicateBlock],
+		[sourceBlocks],
 	);
 
-	const handleAddBlock = useCallback(
-		async (blockData: BlockData) => {
-			if (!overlayTrack) return;
+	const duplicateOverlay = useCallback(
+		async (blockId: string) => {
+			const block = sourceBlocks.find((b) => b._id === blockId);
+			if (!block || block.blockType === "video") return;
+
+			const newStartMs = findOverlaySlot(
+				block.blockType,
+				block.startMs + block.durationMs,
+				block.durationMs,
+			);
+			if (newStartMs === null) {
+				toast.error("No room on that lane to duplicate");
+				return;
+			}
 
 			if (isLocalMode) {
-				addLocalBlock({
-					trackId: (overlayTrack as any).id || (overlayTrack as any)._id,
+				const { _id, _creationTime, projectId: _p, ...rest } = block;
+				addLocalBlock({ ...rest, startMs: newStartMs, createdAt: Date.now() });
+				return;
+			}
+			await duplicateBlock({ blockId: toBlockId(blockId), newStartMs });
+		},
+		[sourceBlocks, findOverlaySlot, isLocalMode, addLocalBlock, duplicateBlock],
+	);
+
+	const addOverlay = useCallback(
+		async (blockData: BlockData) => {
+			if (!overlayTrackId) return;
+
+			const playheadMs = usePlayheadStore.getState().playheadMs;
+			const durationMs = Math.min(
+				NEW_OVERLAY_DURATION_MS,
+				Math.max(
+					MIN_OVERLAY_DURATION_MS,
+					MIN_CLIP_DURATION_MS,
+					getContentEndMs(sourceBlocks),
+				),
+			);
+			const startMs = findOverlaySlot(blockData.type, playheadMs, durationMs);
+			if (startMs === null) {
+				toast.error(
+					`No room for another ${blockData.label.toLowerCase()} block`,
+				);
+				return;
+			}
+
+			const metadata: TimelineBlockMetadata = {
+				label: blockData.label,
+				color: blockData.color,
+				zoomLevel: blockData.zoomLevel,
+				cropX: blockData.cropX,
+				cropY: blockData.cropY,
+				cropW: blockData.cropW,
+				cropH: blockData.cropH,
+			};
+
+			if (isLocalMode) {
+				const id = addLocalBlock({
+					trackId: overlayTrackId as Id<"timeline_tracks">,
 					blockType: blockData.type,
-					startMs: Math.round(Math.max(0, currentTime) * 1000),
-					durationMs: Math.round(1.5 * 1000),
+					startMs,
+					durationMs,
 					trimStartMs: 0,
 					trimEndMs: 0,
 					zIndex: 1,
-					transforms: {
-						scale: 1,
-						x: 0,
-						y: 0,
-						opacity: 1,
-						rotation: 0,
-					},
-					metadata: {
-						label: blockData.label,
-						color: blockData.color,
-						zoomLevel: blockData.zoomLevel,
-						cropX: blockData.cropX,
-						cropY: blockData.cropY,
-						cropW: blockData.cropW,
-						cropH: blockData.cropH,
-					},
+					transforms: { scale: 1, x: 0, y: 0, opacity: 1, rotation: 0 },
+					metadata,
 					createdAt: Date.now(),
 				});
-			} else {
-				if (!projectId) return;
-				await createBlock({
-					projectId,
-					trackId: (overlayTrack as any)._id || (overlayTrack as any).id,
-					blockType: blockData.type,
-					startMs: Math.round(Math.max(0, currentTime) * 1000),
-					durationMs: Math.round(1.5 * 1000),
-					metadata: {
-						label: blockData.label,
-						color: blockData.color,
-						zoomLevel: blockData.zoomLevel,
-						cropX: blockData.cropX,
-						cropY: blockData.cropY,
-						cropW: blockData.cropW,
-						cropH: blockData.cropH,
-					},
-				});
+				setSelectedBlock(id);
+				return;
 			}
+			if (!projectId) return;
+			const id = await createBlock({
+				projectId,
+				trackId: overlayTrackId as Id<"timeline_tracks">,
+				blockType: blockData.type,
+				startMs,
+				durationMs,
+				metadata,
+			});
+			setSelectedBlock(id);
 		},
 		[
+			overlayTrackId,
+			sourceBlocks,
+			findOverlaySlot,
 			isLocalMode,
-			projectId,
-			overlayTrack,
-			currentTime,
 			addLocalBlock,
+			setSelectedBlock,
+			projectId,
 			createBlock,
 		],
 	);
 
-	const handleBlockTrimStart = useCallback(
-		(_blockId: string, _side: "left" | "right") => {},
-		[],
-	);
+	const splitAt = useCallback(
+		async (timeMs: number) => {
+			const contains = (b: ConvexTimelineBlock) =>
+				timeMs > b.startMs && timeMs < b.startMs + b.durationMs;
+			const selected = sourceBlocks.find((b) => b._id === selectedBlock);
+			const target =
+				selected && contains(selected)
+					? selected
+					: getVideoClips(sourceBlocks).find(contains);
+			if (!target) return;
 
-	const handleBlockTrimPreview = useCallback(
-		(
-			blockId: string,
-			trimStartMs: number,
-			trimEndMs: number,
-			newStartMs?: number,
-			newDurationMs?: number,
-		) => {
-			const sourceBlocks = isLocalMode ? localBlocks : convexBlocks;
-			if (!sourceBlocks) return;
-
-			const previewBlocks = sourceBlocks.map((block) =>
-				block._id === (blockId as Id<"timeline_blocks">)
-					? {
-							...block,
-							trimStartMs: Math.round(trimStartMs),
-							trimEndMs: Math.round(trimEndMs),
-							...(newStartMs !== undefined && {
-								startMs: Math.round(newStartMs),
-							}),
-							...(newDurationMs !== undefined && {
-								durationMs: Math.round(newDurationMs),
-							}),
-						}
-					: block,
-			);
-
-			updateBlocks(previewBlocks);
-		},
-		[isLocalMode, localBlocks, convexBlocks, updateBlocks],
-	);
-
-	const handleBlockTrimEnd = useCallback(
-		async (
-			blockId: string,
-			trimStartMs: number,
-			trimEndMs: number,
-			newStartMs?: number,
-			newDurationMs?: number,
-		) => {
-			const clampPlayheadAfterTrim = (
-				block: { startMs: number; durationMs: number },
-			) => {
-				const visibleEnd =
-					(newStartMs ?? block.startMs) + (newDurationMs ?? block.durationMs);
-				const { playheadMs, setPlayheadMs } = usePlayheadStore.getState();
-				if (playheadMs >= visibleEnd) {
-					setPlayheadMs(Math.max(0, visibleEnd - 1), "block-move");
-				}
-				useCompositionStore.getState().computeActiveBlock(
-					usePlayheadStore.getState().playheadMs,
-				);
-			};
-
-			if (isLocalMode) {
-				const block = localBlocks.find((b) => b._id === blockId);
-				if (!block) return;
-
-				const updates: Partial<typeof block> = {
-					trimStartMs: Math.round(trimStartMs),
-					trimEndMs: Math.round(trimEndMs),
-				};
-
-				if (newStartMs !== undefined) updates.startMs = Math.round(newStartMs);
-				if (newDurationMs !== undefined)
-					updates.durationMs = Math.round(newDurationMs);
-
-				updateLocalBlock(blockId, updates);
-				updateBlocks(useLocalTimelineStore.getState().localBlocks);
-				clampPlayheadAfterTrim(block);
-			} else {
-				const block = convexBlocks?.find((b) => b._id === blockId);
-				if (!block) return;
-
-				const committed = {
-					trimStartMs: Math.round(trimStartMs),
-					trimEndMs: Math.round(trimEndMs),
-					startMs:
-						newStartMs !== undefined ? Math.round(newStartMs) : block.startMs,
-					durationMs:
-						newDurationMs !== undefined
-							? Math.round(newDurationMs)
-							: block.durationMs,
-				};
-
-				try {
-					await updateTrim({
-						blockId: blockId as Id<"timeline_blocks">,
-						trimStartMs: committed.trimStartMs,
-						trimEndMs: committed.trimEndMs,
-						startMs: committed.startMs,
-						durationMs: committed.durationMs,
-					});
-					if (convexBlocks) {
-						const optimistic = convexBlocks.map((b) =>
-							b._id === blockId ? { ...b, ...committed } : b,
-						);
-						updateBlocks(optimistic);
-					}
-					clampPlayheadAfterTrim(block);
-				} catch (err) {
-					console.error("Trim commit failed:", err);
-					if (convexBlocks) updateBlocks(convexBlocks);
-				}
+			const splitTimeMs = Math.round(timeMs);
+			const minimum =
+				target.blockType === "video"
+					? MIN_CLIP_DURATION_MS
+					: MIN_OVERLAY_DURATION_MS;
+			if (
+				!Number.isFinite(splitTimeMs) ||
+				splitTimeMs - target.startMs < minimum ||
+				target.startMs + target.durationMs - splitTimeMs < minimum
+			)
+				return;
+			if (!isLocalMode) {
+				await splitBlock({ blockId: target._id, splitTimeMs });
+				return;
 			}
-		},
-		[isLocalMode, localBlocks, convexBlocks, updateLocalBlock, updateTrim, updateBlocks],
-	);
 
-	const splitBlock = useMutation(api.timeline_blocks.split);
-
-	const handleBlockSplit = useCallback(
-		async (blockId: string, splitTimeMs: number) => {
-			if (isLocalMode) {
-				const block = localBlocks.find((b) => b._id === blockId);
-				if (!block) return;
-
-				const blockStart = block.startMs;
-				const blockEnd = block.startMs + block.durationMs;
-
-				if (splitTimeMs <= blockStart || splitTimeMs >= blockEnd) {
-					console.warn("Split time must be within block boundaries");
-					return;
-				}
-
-				// 1. Update original block duration
-				const firstPartDuration = splitTimeMs - blockStart;
-				updateLocalBlock(blockId, {
-					durationMs: Math.round(firstPartDuration),
-				});
-
-				// 2. Create new block for the second part
-				const secondPartDuration = block.durationMs - firstPartDuration;
-				const timeOffset = splitTimeMs - blockStart;
-
-				// For video blocks, we need to adjust trimStart to maintain continuity
-				const newTrimStart = (block.trimStartMs || 0) + timeOffset;
-
-				addLocalBlock({
-					trackId: block.trackId,
-					blockType: block.blockType,
-					startMs: Math.round(splitTimeMs),
-					durationMs: Math.round(secondPartDuration),
-					trimStartMs: Math.round(newTrimStart),
-					trimEndMs: block.trimEndMs,
-					zIndex: block.zIndex,
-					transforms: { ...block.transforms },
-					metadata: { ...block.metadata },
-					createdAt: Date.now(),
-				});
-			} else {
-				await splitBlock({
-					blockId: blockId as Id<"timeline_blocks">,
-					splitTimeMs: Math.round(splitTimeMs),
-				});
-			}
-		},
-		[isLocalMode, localBlocks, updateLocalBlock, addLocalBlock, splitBlock],
-	);
-
-	const handleBlockUpdateMetadata = useCallback(
-		async (
-			blockId: string,
-			metadata: {
-				cropX?: number;
-				cropY?: number;
-				cropW?: number;
-				cropH?: number;
-				zoomLevel?: number;
-			},
-			persist = true,
-		) => {
-			const sourceBlocks = isLocalMode ? localBlocks : convexBlocks;
-			if (!sourceBlocks) return;
-
-			const block = sourceBlocks.find(
-				(b) => b._id === (blockId as Id<"timeline_blocks">),
+			const firstDurationMs = splitTimeMs - target.startMs;
+			const { _id, _creationTime, projectId: _p, ...rest } = target;
+			replaceLocalBlocks(
+				sourceBlocks.map((b) =>
+					b._id === target._id
+						? {
+								...b,
+								durationMs: firstDurationMs,
+								trimEndMs:
+									b.blockType === "video"
+										? b.trimEndMs + b.durationMs - firstDurationMs
+										: b.trimEndMs,
+							}
+						: b,
+				),
 			);
-			if (!block) return;
-
-			const mergedMetadata = {
-				...(block.metadata ?? {}),
-				...metadata,
-			};
-
-			// Optimistic update so the timeline + preview reflect changes immediately
-			const previewBlocks = sourceBlocks.map((b) =>
-				b._id === (blockId as Id<"timeline_blocks">)
-					? { ...b, metadata: mergedMetadata }
-					: b,
-			);
-			updateBlocks(previewBlocks);
-			useCompositionStore
-				.getState()
-				.computeActiveBlock(usePlayheadStore.getState().playheadMs);
-
-			if (!persist) return;
-
-			if (isLocalMode) {
-				updateLocalBlock(blockId, { metadata: mergedMetadata });
-			} else {
-				await updateMetadata({
-					blockId: blockId as Id<"timeline_blocks">,
-					metadata: mergedMetadata,
-				});
-			}
+			addLocalBlock({
+				...rest,
+				startMs: splitTimeMs,
+				durationMs: target.durationMs - firstDurationMs,
+				trimStartMs:
+					target.blockType === "video"
+						? target.trimStartMs + firstDurationMs
+						: target.trimStartMs,
+				metadata: { ...target.metadata },
+				createdAt: Date.now(),
+			});
 		},
 		[
+			sourceBlocks,
+			selectedBlock,
 			isLocalMode,
-			localBlocks,
-			convexBlocks,
+			splitBlock,
+			replaceLocalBlocks,
+			addLocalBlock,
+		],
+	);
+
+	const updateBlockMetadata = useCallback(
+		async (
+			blockId: string,
+			metadata: Partial<TimelineBlockMetadata>,
+			persist = true,
+		) => {
+			const block = sourceBlocks.find((b) => b._id === blockId);
+			if (!block) return;
+
+			const mergedMetadata = { ...(block.metadata ?? {}), ...metadata };
+			const next = sourceBlocks.map((b) =>
+				b._id === blockId ? { ...b, metadata: mergedMetadata } : b,
+			);
+			updateBlocks(next);
+
+			if (!persist) return;
+			if (isLocalMode) {
+				replaceLocalBlocks(next);
+				return;
+			}
+			await updateMetadata({
+				blockId: toBlockId(blockId),
+				metadata: mergedMetadata,
+			});
+		},
+		[
+			sourceBlocks,
 			updateBlocks,
-			updateLocalBlock,
+			isLocalMode,
+			replaceLocalBlocks,
 			updateMetadata,
 		],
 	);
 
+	// UI event handlers must report rejected writes and restore the committed preview.
+	const guarded =
+		<Args extends unknown[], Result>(
+			action: (...args: Args) => Promise<Result>,
+		) =>
+		async (...args: Args): Promise<Result | undefined> => {
+			try {
+				return await action(...args);
+			} catch (error) {
+				console.error("Timeline edit failed:", error);
+				updateBlocks(sourceBlocks);
+				toast.error("Couldn't save that edit. Please try again.");
+			}
+		};
+
 	return {
 		blocks,
-		convexBlocks: isLocalMode ? localBlocks : convexBlocks,
-		handleBlockUpdateMetadata,
-		handleBlockDragPreview,
-		handleBlockDragEnd,
-		handleBlockResizeStart,
-		handleBlockResizePreview,
-		handleBlockResizeEnd,
-		handleBlockDelete,
-		handleBlockDuplicate,
-		handleAddBlock,
-		handleBlockTrimStart,
-		handleBlockTrimPreview,
-		handleBlockTrimEnd,
-		handleBlockSplit,
+		sourceBlocks,
+		mediaDurationMs,
+		previewBlock,
+		previewTimeline,
+		cancelPreview,
+		commitTimeline: commitBlocks,
+		trimVideoClip,
+		moveVideoClip,
+		setOverlayTiming,
+		deleteBlock: guarded(deleteBlock),
+		duplicateOverlay: guarded(duplicateOverlay),
+		addOverlay: guarded(addOverlay),
+		splitAt: guarded(splitAt),
+		updateBlockMetadata: guarded(updateBlockMetadata),
 	};
 };
+
+export type TimelineBlocksApi = ReturnType<typeof useTimelineBlocks>;

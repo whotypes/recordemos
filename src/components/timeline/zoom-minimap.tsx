@@ -1,11 +1,12 @@
 "use client"
 
 import { useVideoPlayerStore } from "@/lib/video-player-store"
+import { getVideoThumbnail } from "@/lib/video-thumbnails"
 import type React from "react"
 import { useEffect, useRef, useState } from "react"
 
 interface ZoomMinimapProps {
-  /** Time (seconds) into the timeline to grab the thumbnail frame from. */
+  /** Time (seconds) into the source video to grab the thumbnail frame from. */
   frameTime: number
   /** Zoom magnification (e.g. 1.5 = 150%). */
   zoomLevel: number
@@ -16,89 +17,6 @@ interface ZoomMinimapProps {
   onFocusPreview?: (focusX: number, focusY: number) => void
   /** Called when the focus point drag finishes. */
   onFocusCommit?: (focusX: number, focusY: number) => void
-}
-
-// Cache thumbnails per (src + rounded time) so we don't re-decode constantly.
-const thumbnailCache = new Map<string, string>()
-
-async function captureThumbnail(
-  src: string,
-  timeSec: number,
-): Promise<string | null> {
-  const key = `${src}@${timeSec.toFixed(2)}`
-  const cached = thumbnailCache.get(key)
-  if (cached) return cached
-
-  return new Promise((resolve) => {
-    const video = document.createElement("video")
-    video.crossOrigin = "anonymous"
-    video.muted = true
-    video.playsInline = true
-    video.preload = "auto"
-    video.src = src
-
-    let settled = false
-    const cleanup = () => {
-      video.removeAttribute("src")
-      video.load()
-    }
-
-    const grab = () => {
-      if (settled) return
-      settled = true
-      try {
-        const w = video.videoWidth
-        const h = video.videoHeight
-        if (!w || !h) {
-          cleanup()
-          resolve(null)
-          return
-        }
-        const maxDim = 240
-        const ratio = Math.min(maxDim / w, maxDim / h, 1)
-        const canvas = document.createElement("canvas")
-        canvas.width = Math.round(w * ratio)
-        canvas.height = Math.round(h * ratio)
-        const ctx = canvas.getContext("2d")
-        if (!ctx) {
-          cleanup()
-          resolve(null)
-          return
-        }
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.7)
-        thumbnailCache.set(key, dataUrl)
-        cleanup()
-        resolve(dataUrl)
-      } catch {
-        cleanup()
-        resolve(null)
-      }
-    }
-
-    video.addEventListener("seeked", grab, { once: true })
-    video.addEventListener("error", () => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(null)
-    })
-    video.addEventListener(
-      "loadeddata",
-      () => {
-        const target = Math.min(
-          Math.max(0, timeSec),
-          Math.max(0, (video.duration || 0) - 0.05),
-        )
-        try {
-          video.currentTime = target
-        } catch {
-          grab()
-        }
-      },
-      { once: true },
-    )
-  })
 }
 
 export default function ZoomMinimap({
@@ -126,7 +44,7 @@ export default function ZoomMinimap({
       setThumb(null)
       return
     }
-    captureThumbnail(videoSrc, frameTime).then((url) => {
+    getVideoThumbnail(videoSrc, frameTime).then((url) => {
       if (active) setThumb(url)
     })
     return () => {
