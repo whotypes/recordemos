@@ -1,7 +1,7 @@
 import { v } from "convex/values"
 import type { Id } from "./_generated/dataModel"
 import { mutation } from "./_generated/server"
-import { hasProjectAccess } from "./auth_helpers"
+import { canModifyProject } from "./auth_helpers"
 import { r2 } from "./r2"
 import { getCurrentUser } from "./users"
 
@@ -11,7 +11,26 @@ export const initializeProjectTimeline = mutation({
     assetId: v.id("assets"),
     durationMs: v.number(),
   },
+  returns: v.object({
+    videoTrackId: v.id("timeline_tracks"),
+    overlayTrackId: v.id("timeline_tracks"),
+  }),
   handler: async (ctx, args) => {
+    const user = await getCurrentUser(ctx)
+    if (!user) {
+      throw new Error("Not authenticated")
+    }
+
+    const canModify = await canModifyProject(ctx, user._id, args.projectId)
+    if (!canModify) {
+      throw new Error("Not authorized to modify this project")
+    }
+
+    const asset = await ctx.db.get(args.assetId)
+    if (!asset || asset.projectId !== args.projectId) {
+      throw new Error("Asset does not belong to this project")
+    }
+
     const existingTracks = await ctx.db
       .query("timeline_tracks")
       .withIndex("byProject", (q) => q.eq("projectId", args.projectId))
@@ -34,10 +53,36 @@ export const initializeProjectTimeline = mutation({
       })
 
       await ctx.db.insert("project_settings", {
-        projectId: args.projectId,
-        aspectRatio: "16:9",
-        backgroundColor: "#000000",
-        zoomPanMode: false,
+      projectId: args.projectId,
+      // frame/canvas settings
+      aspectRatio: "16:9",
+      zoomLevel: 100,
+      hideToolbars: false,
+      // background settings
+      backgroundColor: "#1a1a1a",
+      backgroundType: "gradient",
+      gradientAngle: 170,
+      // video transform settings
+      scale: 1,
+      translateX: 0,
+      translateY: 0,
+      rotateX: 0,
+      rotateY: 0,
+      rotateZ: 0,
+      perspective: 2000,
+      // browser frame settings
+      frameHeight: "small",
+      showSearchBar: false,
+      showStroke: true,
+      macOsDarkColor: "#1a1a1a",
+      macOsLightColor: "#f4f4f4",
+      arcDarkMode: false,
+      hideButtons: false,
+      hasButtonColor: true,
+      selectedFrame: "None",
+      frameRoundness: 0.4,
+      searchBarText: "",
+      zoomPanMode: false,
       })
     } else {
       const videoTrack = existingTracks.find((t) => t.kind === "video")
@@ -103,14 +148,15 @@ export const replaceProjectBaseVideo = mutation({
     durationMs: v.number(),
     previousAssetId: v.id("assets"),
   },
+  returns: v.object({ success: v.boolean() }),
   handler: async (ctx, args) => {
     const user = await getCurrentUser(ctx)
     if (!user) {
       throw new Error("Not authenticated")
     }
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, args.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 

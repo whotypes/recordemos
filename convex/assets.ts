@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { mutation, query, type QueryCtx } from "./_generated/server";
 import { r2 } from "./r2";
 import { getCurrentUser, getCurrentUserOrThrow } from "./users";
-import { hasProjectAccess } from "./auth_helpers";
+import { canModifyProject, hasProjectAccess } from "./auth_helpers";
 
 // R2 client API setup
 export const { generateUploadUrl, syncMetadata } = r2.clientApi({
@@ -37,9 +37,9 @@ export const verifyProjectAccess = query({
             return { valid: false, error: "Project not found" };
         }
 
-        const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId);
-        if (!hasAccess) {
-            return { valid: false, error: "Not authorized to access this project" };
+        const canModify = await canModifyProject(ctx, user._id, args.projectId);
+        if (!canModify) {
+            return { valid: false, error: "Not authorized to modify this project" };
         }
 
         return { valid: true };
@@ -68,9 +68,9 @@ export const insertAssetRow = mutation({
             throw new Error("Project not found");
         }
 
-        const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId);
-        if (!hasAccess) {
-            throw new Error("Not authorized to add assets to this project");
+        const canModify = await canModifyProject(ctx, user._id, args.projectId);
+        if (!canModify) {
+            throw new Error("Not authorized to modify this project");
         }
 
         const assetId = await ctx.db.insert("assets", {
@@ -243,9 +243,9 @@ export const deleteAsset = mutation({
         }
 
         // check if user has access to the project that owns this asset
-        const hasAccess = await hasProjectAccess(ctx, user._id, asset.projectId);
-        if (!hasAccess) {
-            throw new Error("Not authorized to delete this asset");
+        const canModify = await canModifyProject(ctx, user._id, asset.projectId);
+        if (!canModify) {
+            throw new Error("Not authorized to modify this project");
         }
 
         // delete all timeline blocks that reference this asset

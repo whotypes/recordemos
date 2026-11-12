@@ -1,6 +1,6 @@
 import { v } from "convex/values"
 import { mutation, query } from "./_generated/server"
-import { hasProjectAccess } from "./auth_helpers"
+import { canModifyProject, hasProjectAccess } from "./auth_helpers"
 import { getCurrentUser } from "./users"
 
 export const list = query({
@@ -25,8 +25,65 @@ export const list = query({
 
 export const get = query({
   args: { blockId: v.id("timeline_blocks") },
+  returns: v.union(
+    v.object({
+      _id: v.id("timeline_blocks"),
+      _creationTime: v.number(),
+      projectId: v.id("projects"),
+      trackId: v.id("timeline_tracks"),
+      assetId: v.optional(v.id("assets")),
+      blockType: v.union(
+        v.literal("video"),
+        v.literal("zoom"),
+        v.literal("pan"),
+        v.literal("trim"),
+        v.literal("text"),
+        v.literal("image")
+      ),
+      startMs: v.number(),
+      durationMs: v.number(),
+      trimStartMs: v.number(),
+      trimEndMs: v.number(),
+      zIndex: v.number(),
+      transforms: v.object({
+        scale: v.number(),
+        x: v.number(),
+        y: v.number(),
+        opacity: v.number(),
+        rotation: v.number(),
+      }),
+      metadata: v.optional(
+        v.object({
+          label: v.optional(v.string()),
+          color: v.optional(v.string()),
+          zoomLevel: v.optional(v.number()),
+          cropX: v.optional(v.number()),
+          cropY: v.optional(v.number()),
+          cropW: v.optional(v.number()),
+          cropH: v.optional(v.number()),
+        })
+      ),
+      createdAt: v.number(),
+    }),
+    v.null()
+  ),
   handler: async (ctx, args) => {
-    return await ctx.db.get(args.blockId)
+    const user = await getCurrentUser(ctx)
+    if (!user) {
+      throw new Error("Not authenticated")
+    }
+
+    const block = await ctx.db.get(args.blockId)
+    if (!block) {
+      return null
+    }
+
+    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
+    if (!hasAccess) {
+      throw new Error("Not authorized to view this project")
+    }
+
+    return block
   },
 })
 
@@ -75,8 +132,8 @@ export const create = mutation({
       throw new Error("Not authenticated")
     }
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, args.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -126,8 +183,8 @@ export const updatePosition = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -191,8 +248,8 @@ export const updateSize = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -254,12 +311,17 @@ export const updateTrim = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
-    const updates: any = {
+    const updates: {
+      trimStartMs: number
+      trimEndMs: number
+      startMs?: number
+      durationMs?: number
+    } = {
       trimStartMs: args.trimStartMs,
       trimEndMs: args.trimEndMs,
     }
@@ -304,8 +366,8 @@ export const updateTransforms = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -355,8 +417,8 @@ export const updateMetadata = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -381,7 +443,10 @@ export const updateMetadata = mutation({
 })
 
 export const remove = mutation({
-  args: { blockId: v.id("timeline_blocks") },
+  args: {
+    blockId: v.id("timeline_blocks"),
+    ripple: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
     const user = await getCurrentUser(ctx)
     if (!user) {
@@ -391,11 +456,22 @@ export const remove = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
+    // Ripple closes the hole. Otherwise later clips stay where they are.
+    if (args.ripple && block.blockType === "video") {
+      const clips = await ctx.db.query("timeline_blocks")
+        .withIndex("byTrack", q => q.eq("trackId", block.trackId)).collect()
+      const after = block.startMs + block.durationMs
+      for (const clip of clips) {
+        if (clip.blockType !== "video" || clip._id === block._id) continue
+        if (clip.startMs < after) continue
+        await ctx.db.patch(clip._id, { startMs: clip.startMs - block.durationMs })
+      }
+    }
     await ctx.db.delete(args.blockId)
 
     await ctx.db.insert("timeline_edits", {
@@ -421,8 +497,8 @@ export const duplicate = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) throw new Error("Block not found")
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -459,6 +535,8 @@ export const batchUpdate = mutation({
         blockId: v.id("timeline_blocks"),
         startMs: v.optional(v.number()),
         durationMs: v.optional(v.number()),
+        trimStartMs: v.optional(v.number()),
+        trimEndMs: v.optional(v.number()),
       })
     ),
   },
@@ -468,12 +546,21 @@ export const batchUpdate = mutation({
       throw new Error("Not authenticated")
     }
 
-    // verify access for each block's project before updating
+    for (const update of args.updates) {
+      for (const key of ["startMs", "durationMs", "trimStartMs", "trimEndMs"] as const) {
+        const value = update[key]
+        if (value !== undefined && (!Number.isFinite(value) || value < 0 || (key === "durationMs" && value === 0))) {
+          throw new Error("Invalid timeline timing")
+        }
+      }
+    }
+
+    // verify write access for each block's project before updating
     for (const update of args.updates) {
       const block = await ctx.db.get(update.blockId)
       if (block) {
-        const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-        if (!hasAccess) {
+        const canModify = await canModifyProject(ctx, user._id, block.projectId)
+        if (!canModify) {
           throw new Error("Not authorized to modify this project")
         }
       }
@@ -483,10 +570,14 @@ export const batchUpdate = mutation({
       const patches: Partial<{
         startMs: number
         durationMs: number
+        trimStartMs: number
+        trimEndMs: number
       }> = {}
 
       if (update.startMs !== undefined) patches.startMs = update.startMs
       if (update.durationMs !== undefined) patches.durationMs = update.durationMs
+      if (update.trimStartMs !== undefined) patches.trimStartMs = update.trimStartMs
+      if (update.trimEndMs !== undefined) patches.trimEndMs = update.trimEndMs
 
       await ctx.db.patch(update.blockId, patches)
     }
@@ -507,15 +598,16 @@ export const split = mutation({
     const block = await ctx.db.get(args.blockId)
     if (!block) return
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, block.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, block.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
     const blockStart = block.startMs
     const blockEnd = block.startMs + block.durationMs
 
-    if (args.splitTimeMs <= blockStart || args.splitTimeMs >= blockEnd) {
+    const minimum = block.blockType === "video" ? 100 : 200
+    if (!Number.isFinite(args.splitTimeMs) || args.splitTimeMs - blockStart < minimum || blockEnd - args.splitTimeMs < minimum) {
       throw new Error("Split time must be within block boundaries")
     }
 
@@ -523,6 +615,7 @@ export const split = mutation({
     const firstPartDuration = args.splitTimeMs - blockStart
     await ctx.db.patch(args.blockId, {
       durationMs: firstPartDuration,
+      trimEndMs: block.blockType === "video" ? block.trimEndMs + block.durationMs - firstPartDuration : block.trimEndMs,
     })
 
     // 2. Create new block for the second part
@@ -531,7 +624,7 @@ export const split = mutation({
 
     // For video blocks, we need to adjust trimStart to maintain continuity
     // newTrimStart = oldTrimStart + timeOffset
-    const newTrimStart = (block.trimStartMs || 0) + timeOffset
+    const newTrimStart = block.trimStartMs + (block.blockType === "video" ? timeOffset : 0)
 
     const newBlockId = await ctx.db.insert("timeline_blocks", {
       projectId: block.projectId,

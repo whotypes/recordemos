@@ -14,6 +14,7 @@ import type * as autumn from "../autumn.js";
 import type * as http from "../http.js";
 import type * as notifications from "../notifications.js";
 import type * as presence from "../presence.js";
+import type * as project_cleanup from "../project_cleanup.js";
 import type * as project_settings from "../project_settings.js";
 import type * as projects from "../projects.js";
 import type * as r2 from "../r2.js";
@@ -36,6 +37,7 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   notifications: typeof notifications;
   presence: typeof presence;
+  project_cleanup: typeof project_cleanup;
   project_settings: typeof project_settings;
   projects: typeof projects;
   r2: typeof r2;

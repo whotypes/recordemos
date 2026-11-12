@@ -2,7 +2,12 @@ import { v } from "convex/values";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { action, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+import { deleteProjectData } from "./project_cleanup";
 import { getCurrentUser } from "./users";
+
+const PRO_PRODUCT_ID = "record_demos_pro";
+const FREE_PROJECT_LIMIT = 1;
+const PRO_PROJECT_LIMIT = 10;
 
 export const getUserAndProjectCount = internalQuery({
   args: {},
@@ -48,42 +53,46 @@ export const createInternal = internalMutation({
 export const create = action({
   args: { name: v.string() },
   handler: async (ctx, args): Promise<{ projectId: Id<"projects">; projectCountBefore: number; projectCountAfter: number }> => {
-    const { user, projectCount } = await ctx.runQuery(internal.projects.getUserAndProjectCount as any);
+    const { user, projectCount } = await ctx.runQuery(internal.projects.getUserAndProjectCount);
 
     if (!user) throw new Error("Not authenticated");
 
     const projectCountBefore = projectCount;
 
-    const checkResult = await ctx.runAction(api.autumn.check, {
-      featureId: "1_active_project",
-    });
+    const customerResult = await ctx.runAction(api.autumn.createCustomer, {});
 
-    if (checkResult.error) {
-      throw new Error(`Failed to check plan: ${checkResult.error.message}`);
+    if (customerResult.error) {
+      throw new Error(`Failed to check plan: ${customerResult.error.message}`);
     }
 
-    const hasFreePlanFeature = checkResult.data?.allowed === true;
-    const planId = hasFreePlanFeature ? "free" : "pro";
-    const maxProjects = planId === "pro" ? 10 : 1;
+    const isPro =
+      customerResult.data?.products?.some(
+        (product) =>
+          product.id === PRO_PRODUCT_ID &&
+          (product.status === "active" ||
+            product.status === "trialing" ||
+            product.status === "past_due"),
+      ) ?? false;
+    const maxProjects = isPro ? PRO_PROJECT_LIMIT : FREE_PROJECT_LIMIT;
 
     if (projectCountBefore >= maxProjects) {
       throw new Error(
-        planId === "free"
-          ? "Free plan allows only 1 project. Upgrade to Pro to create more projects."
-          : "Project limit reached. You can create up to 10 projects on the Pro plan."
+        isPro
+          ? "Project limit reached. You can create up to 10 projects on the Pro plan."
+          : "Free plan allows only 1 project. Upgrade to Pro to create more projects."
       );
     }
 
     const now = Date.now();
 
-    const projectId = await ctx.runMutation(internal.projects.createInternal as any, {
+    const projectId = await ctx.runMutation(internal.projects.createInternal, {
       ownerId: user._id,
       name: args.name,
       createdAt: now,
       updatedAt: now,
     });
 
-    const { projectCount: projectCountAfter } = await ctx.runQuery(internal.projects.getUserAndProjectCount as any);
+    const { projectCount: projectCountAfter } = await ctx.runQuery(internal.projects.getUserAndProjectCount);
 
     return { projectId, projectCountBefore, projectCountAfter };
   }
@@ -159,7 +168,7 @@ export const deleteProject = mutation({
       throw new Error("Only project owners can delete projects");
     }
 
-    await ctx.db.delete(args.projectId);
+    await deleteProjectData(ctx, args.projectId);
   }
 });
 

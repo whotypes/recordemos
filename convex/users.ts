@@ -1,10 +1,16 @@
 import { UserJSON } from "@clerk/backend";
 import type { Product } from "autumn-js";
 import { v, Validator } from "convex/values";
-import { api } from "./_generated/api";
-import { internalAction, internalMutation, mutation, query, QueryCtx } from "./_generated/server";
+import { api, internal } from "./_generated/api";
+import { internalAction, internalMutation, internalQuery, mutation, query, QueryCtx } from "./_generated/server";
 import { autumn } from "./autumn";
-import { r2 } from "./r2";
+import { deleteProjectData } from "./project_cleanup";
+
+const publicUserPreview = v.object({
+  _id: v.id("users"),
+  username: v.string(),
+  image: v.string(),
+});
 
 export const current = query({
   args: {},
@@ -15,22 +21,45 @@ export const current = query({
 
 export const list = query({
   args: {},
+  returns: v.array(publicUserPreview),
   handler: async (ctx) => {
-    return await ctx.db.query("users").collect();
+    const user = await getCurrentUser(ctx);
+    if (!user) {
+      throw new Error("Not authenticated");
+    }
+
+    const allUsers = await ctx.db.query("users").collect();
+    return allUsers.map((u) => ({
+      _id: u._id,
+      username: u.username,
+      image: u.image,
+    }));
   },
 });
 
 export const search = query({
   args: { query: v.string() },
-  handler: async (ctx, { query }) => {
-    const lowerQuery = query.toLowerCase();
+  returns: v.array(publicUserPreview),
+  handler: async (ctx, { query: searchQuery }) => {
+    const user = await getCurrentUser(ctx);
+    if (!user) {
+      throw new Error("Not authenticated");
+    }
+
+    const lowerQuery = searchQuery.toLowerCase();
     const allUsers = await ctx.db.query("users").collect();
 
-    return allUsers.filter(
-      (user) =>
-        user.username.toLowerCase().includes(lowerQuery) ||
-        user.email.toLowerCase().includes(lowerQuery)
-    );
+    return allUsers
+      .filter(
+        (u) =>
+          u.username.toLowerCase().includes(lowerQuery) ||
+          u.email.toLowerCase().includes(lowerQuery)
+      )
+      .map((u) => ({
+        _id: u._id,
+        username: u.username,
+        image: u.image,
+      }));
   },
 });
 
@@ -72,17 +101,52 @@ export const ensureCurrentUser = mutation({
 
 export const getByExternalId = query({
   args: { externalId: v.string() },
+  returns: v.union(
+    v.object({
+      _id: v.id("users"),
+      _creationTime: v.number(),
+      username: v.string(),
+      planId: v.union(v.literal("free"), v.literal("pro")),
+      email: v.string(),
+      image: v.string(),
+      externalId: v.string(),
+    }),
+    v.null()
+  ),
+  handler: async (ctx, { externalId }) => {
+    const user = await getCurrentUser(ctx);
+    if (!user) {
+      throw new Error("Not authenticated");
+    }
+
+    return await userByExternalId(ctx, externalId);
+  },
+});
+
+export const getByExternalIdInternal = internalQuery({
+  args: { externalId: v.string() },
+  returns: v.union(
+    v.object({
+      _id: v.id("users"),
+      _creationTime: v.number(),
+      username: v.string(),
+      planId: v.union(v.literal("free"), v.literal("pro")),
+      email: v.string(),
+      image: v.string(),
+      externalId: v.string(),
+    }),
+    v.null()
+  ),
   handler: async (ctx, { externalId }) => {
     return await userByExternalId(ctx, externalId);
   },
 });
 
-
 export const attachFreePlan = internalAction({
   args: { clerkUserId: v.string() },
   async handler(ctx, { clerkUserId }) {
     try {
-      const user = await ctx.runQuery(api.users.getByExternalId, {
+      const user = await ctx.runQuery(internal.users.getByExternalIdInternal, {
         externalId: clerkUserId,
       });
 
@@ -198,94 +262,13 @@ export const deleteFromClerk = internalMutation({
       return;
     }
 
-    // get all projects owned by this user
     const projects = await ctx.db
       .query("projects")
       .withIndex("byOwnerId", (q) => q.eq("ownerId", user._id))
       .collect();
 
-    // delete all data for each project
     for (const project of projects) {
-      // delete all assets and their R2 files
-      const assets = await ctx.db
-        .query("assets")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const asset of assets) {
-        // delete from R2
-        try {
-          await r2.deleteObject(ctx, asset.objectKey);
-        } catch (error) {
-          console.error(`Failed to delete R2 object ${asset.objectKey}:`, error);
-        }
-
-        // delete asset record
-        await ctx.db.delete(asset._id);
-      }
-
-      // delete timeline blocks
-      const timelineBlocks = await ctx.db
-        .query("timeline_blocks")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const block of timelineBlocks) {
-        await ctx.db.delete(block._id);
-      }
-
-      // delete timeline tracks
-      const timelineTracks = await ctx.db
-        .query("timeline_tracks")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const track of timelineTracks) {
-        await ctx.db.delete(track._id);
-      }
-
-      // delete timeline edits
-      const timelineEdits = await ctx.db
-        .query("timeline_edits")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const edit of timelineEdits) {
-        await ctx.db.delete(edit._id);
-      }
-
-      // delete project settings
-      const projectSettings = await ctx.db
-        .query("project_settings")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const settings of projectSettings) {
-        await ctx.db.delete(settings._id);
-      }
-
-      // delete presence records for this project
-      const presenceRecords = await ctx.db
-        .query("presence")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const presence of presenceRecords) {
-        await ctx.db.delete(presence._id);
-      }
-
-      // delete notifications related to this project
-      const projectNotifications = await ctx.db
-        .query("notifications")
-        .withIndex("byProject", (q) => q.eq("projectId", project._id))
-        .collect();
-
-      for (const notification of projectNotifications) {
-        await ctx.db.delete(notification._id);
-      }
-
-      // delete the project itself
-      await ctx.db.delete(project._id);
+      await deleteProjectData(ctx, project._id);
     }
 
     // delete notifications where user is sender or receiver

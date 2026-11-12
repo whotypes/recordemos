@@ -1,6 +1,6 @@
 import { v } from "convex/values"
 import { mutation, query } from "./_generated/server"
-import { hasProjectAccess } from "./auth_helpers"
+import { canModifyProject, hasProjectAccess } from "./auth_helpers"
 import { getCurrentUser } from "./users"
 
 export const get = query({
@@ -35,8 +35,8 @@ export const initialize = mutation({
       throw new Error("Not authenticated")
     }
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, args.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
@@ -121,8 +121,8 @@ export const update = mutation({
       throw new Error("Not authenticated")
     }
 
-    const hasAccess = await hasProjectAccess(ctx, user._id, args.projectId)
-    if (!hasAccess) {
+    const canModify = await canModifyProject(ctx, user._id, args.projectId)
+    if (!canModify) {
       throw new Error("Not authorized to modify this project")
     }
 
