@@ -24,6 +24,7 @@ import {
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { useIsIngestingRecording } from "@/lib/hooks/use-recording-ingest";
 import { useScreenRecorder } from "@/lib/hooks/use-screen-recorder";
 import { useVideoUpload } from "@/lib/hooks/use-video-upload";
 import { getSessionMode } from "@/lib/session-mode";
@@ -41,7 +42,7 @@ import {
 	Trash2,
 	Video as VideoIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import VideoPlaybackControls from "./video-playback-controls";
 
@@ -61,14 +62,12 @@ export default function VideoPanel({ projectId, onExport }: VideoPanelProps) {
 		startScreenRecord,
 		stopScreenRecord,
 		isRecording,
-		recordedVideo,
 		clearRecordedVideo,
 	} = useScreenRecorder();
+	const isIngestingRecording = useIsIngestingRecording();
 	const { uploadVideoFile, projectVerification } = useVideoUpload(
 		projectId as Id<"projects"> | undefined,
 	);
-	const ingestingRecordingRef = useRef(false);
-	const [isIngestingRecording, setIsIngestingRecording] = useState(false);
 	const videoSrc = useVideoPlayerStore((state) => state.videoSrc);
 	const videoFileName = useVideoPlayerStore((state) => state.videoFileName);
 	const videoFileSize = useVideoPlayerStore((state) => state.videoFileSize);
@@ -115,77 +114,6 @@ export default function VideoPanel({ projectId, onExport }: VideoPanelProps) {
 		projectId,
 		cloudUploadEnabled,
 	});
-
-	// auto-ingest recording through the same pipeline as file uploads
-	useEffect(() => {
-		if (!recordedVideo || ingestingRecordingRef.current) return;
-
-		ingestingRecordingRef.current = true;
-		setIsIngestingRecording(true);
-		const { blob, fileName, durationMs } = recordedVideo;
-
-		const ingestRecording = async () => {
-			if (blob.size === 0) {
-				toast.error("Recording failed — no video data was captured");
-				return;
-			}
-
-			const file = new File([blob], fileName, { type: "video/webm" });
-			const replacePreviousAssetId =
-				sessionMode === "cloud-synced" && currentClipAssetId
-					? currentClipAssetId
-					: undefined;
-
-			try {
-				if (sessionMode !== "cloud-synced") {
-					await uploadVideoFile(file, { recordedDurationMs: durationMs });
-				} else {
-					if (projectVerification && !projectVerification.valid) {
-						toast.error(
-							projectVerification.error || "Cannot upload to this project",
-						);
-						return;
-					}
-
-					await uploadVideoFile(file, {
-						projectId: projectId as Id<"projects">,
-						recordedDurationMs: durationMs,
-						replacePreviousAssetId,
-						onUploadComplete: (assetId) => {
-							setCurrentClipAssetId(assetId);
-						},
-					});
-				}
-			} catch (error) {
-				console.error("Recording ingest error:", error);
-				toast.error("Failed to load recording");
-			} finally {
-				clearRecordedVideo();
-				ingestingRecordingRef.current = false;
-				setIsIngestingRecording(false);
-			}
-		};
-
-		void ingestRecording();
-	}, [
-		recordedVideo,
-		sessionMode,
-		projectId,
-		projectVerification,
-		uploadVideoFile,
-		setCurrentClipAssetId,
-		clearRecordedVideo,
-		currentClipAssetId,
-	]);
-
-	// cleanup on unmount to prevent memory leaks
-	useEffect(() => {
-		return () => {
-			if (isRecording) {
-				stopScreenRecord();
-			}
-		};
-	}, [isRecording, stopScreenRecord]);
 
 	const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
 		const file = e.target.files?.[0];

@@ -1,222 +1,235 @@
 import { useCompositionStore } from "@/lib/composition-store";
-import { getDeadZoneStopMs } from "@/lib/playback-bounds";
 import { isValidDuration } from "@/lib/video-metadata";
-import { usePlayheadStore } from "@/lib/playhead-store";
+import { setLivePlayheadMs, usePlayheadStore } from "@/lib/playhead-store";
+import { seekPreviewVideo } from "@/lib/seek-preview";
 import { useTimelineDurationStore } from "@/lib/timeline-duration-store";
 import { useVideoPlayerStore } from "@/lib/video-player-store";
 import { useEffect, useRef } from "react";
+import type { CompiledBlock } from "@/lib/timeline-compiler";
 
 export { getDeadZoneStopMs } from "@/lib/playback-bounds";
 
 export const useVideoPlayer = (videoSrc: string | null) => {
 	const videoRef = useRef<HTMLVideoElement>(null);
-	const rafOwnsPlaybackRef = useRef(false);
-
-	const { setVideoDuration, loop } = useVideoPlayerStore();
-	const { isPlaying, setIsPlaying, setPlayheadMs } = usePlayheadStore();
+	const loop = useVideoPlayerStore((s) => s.loop);
+	const isPlaying = usePlayheadStore((s) => s.isPlaying);
 
 	useEffect(() => {
-		if (!videoRef.current) return;
 		const video = videoRef.current;
-		if (videoSrc) {
-			video.load();
-		} else {
+		if (!video || !videoSrc) return;
+		const metadata = () => {
+			if (!isValidDuration(video.duration)) return;
+			useVideoPlayerStore.getState().setVideoDuration(video.duration);
+			useTimelineDurationStore.getState().setVideoDuration(video.duration);
+		};
+		video.addEventListener("loadedmetadata", metadata);
+		video.load();
+		return () => {
 			video.pause();
-			video.removeAttribute("src");
-			video.load();
-		}
+			video.removeEventListener("loadedmetadata", metadata);
+		};
 	}, [videoSrc]);
 
+	// while paused, the frame follows both the playhead and edits to the clip
+	// under it (trims move the in-point without moving the playhead)
 	useEffect(() => {
-		if (!videoRef.current || !videoSrc) return;
 		const video = videoRef.current;
+		if (!video || !videoSrc || isPlaying) return;
 
-		const handleLoadedMetadata = () => {
-			const duration = video.duration;
-			if (!isValidDuration(duration)) return;
-			setVideoDuration(duration);
-			useTimelineDurationStore.getState().setVideoDuration(duration);
+		const sync = () =>
+			seekPreviewVideo(video, usePlayheadStore.getState().playheadMs);
+		const unsubscribePlayhead = usePlayheadStore.subscribe(
+			(state, previous) => {
+				if (state.playheadMs !== previous.playheadMs) sync();
+			},
+		);
+		const unsubscribeComposition = useCompositionStore.subscribe(
+			(state, previous) => {
+				if (state.activeVideoBlock !== previous.activeVideoBlock) sync();
+			},
+		);
+		video.addEventListener("loadedmetadata", sync);
+		sync();
+		return () => {
+			unsubscribePlayhead();
+			unsubscribeComposition();
+			video.removeEventListener("loadedmetadata", sync);
 		};
-
-		video.addEventListener("loadedmetadata", handleLoadedMetadata);
-		return () => video.removeEventListener("loadedmetadata", handleLoadedMetadata);
-	}, [videoSrc, setVideoDuration]);
+	}, [videoSrc, isPlaying]);
 
 	useEffect(() => {
-		if (!videoRef.current) return;
-		if (isPlaying) {
-			rafOwnsPlaybackRef.current = true;
-			videoRef.current.play().catch(() => {});
-		} else {
-			rafOwnsPlaybackRef.current = false;
-			videoRef.current.pause();
+		const video = videoRef.current;
+		if (!video || !videoSrc) return;
+		if (!isPlaying) {
+			video.pause();
+			return;
 		}
-	}, [isPlaying]);
 
-	useEffect(() => {
-		if (!videoRef.current || !videoSrc) return;
+		let rafId = 0;
+		let disposed = false;
+		let publishing = false;
+		let lastPublish = -Infinity;
+		let active: CompiledBlock | null = null;
+		let pendingGapMs: number | null = null;
+		let gapClock: { originMs: number; originTimestamp: number } | null = null;
 
-		const video = videoRef.current;
-		let rafId: number | null = null;
-		let startTime: number | null = null;
-		let startPlayheadMs: number | null = null;
-
-		const restartFromBeginning = (
-			compiler: NonNullable<ReturnType<typeof useCompositionStore.getState>["compiler"]>,
-			timestamp: number,
-		) => {
-			const startMs = compiler.getPlaybackStartMs();
-			const firstBlock = compiler
-				.getBlocks()
-				.filter((b) => b.blockType === "video")
-				.sort((a, b) => a.startMs - b.startMs)[0];
-			const seekSec = firstBlock ? (firstBlock.trimStartMs || 0) / 1000 : 0;
-
-			startTime = timestamp;
-			startPlayheadMs = startMs;
-			setPlayheadMs(startMs, "playback");
-			useCompositionStore.getState().computeActiveBlock(startMs);
-			video.currentTime = seekSec;
-			return startMs;
+		const publish = (timeMs: number) => {
+			publishing = true;
+			usePlayheadStore.getState().setPlayheadMs(timeMs, "playback");
+			useCompositionStore.getState().computeActiveBlock(timeMs);
+			publishing = false;
 		};
-
-		const updatePlayback = (timestamp: number) => {
-			if (!isPlaying) {
-				rafId = null;
+		const stop = (timeMs: number) => {
+			pendingGapMs = null;
+			gapClock = null;
+			publish(Math.max(0, timeMs));
+			video.pause();
+			usePlayheadStore.getState().setIsPlaying(false);
+		};
+		const play = () => {
+			video.play().catch(() => {
+				if (!disposed) usePlayheadStore.getState().setIsPlaying(false);
+			});
+		};
+		const schedule = () => {
+			if (disposed || !usePlayheadStore.getState().isPlaying) return;
+			rafId = requestAnimationFrame(update);
+		};
+		// Empty ranges keep the timeline clock running. The media clock only
+		// runs inside a clip, and a stall never becomes a catch-up seek.
+		const navigate = (timeMs: number) => {
+			const compiler = useCompositionStore.getState().compiler;
+			const nextActive = compiler?.getActiveVideoBlock(timeMs) ?? null;
+			if (!nextActive) {
+				const end = compiler?.getPlaybackEndMs() ?? 0;
+				if (!compiler || end <= 0 || timeMs >= end) {
+					active = null;
+					stop(end > 0 ? Math.min(timeMs, end - 1) : timeMs);
+					return;
+				}
+				active = null;
+				gapClock = null;
+				pendingGapMs = timeMs;
+				video.pause();
+				publish(timeMs);
 				return;
 			}
-
-			if (startTime === null || startPlayheadMs === null) {
-				startTime = timestamp;
-				startPlayheadMs = usePlayheadStore.getState().playheadMs;
+			pendingGapMs = null;
+			gapClock = null;
+			active = nextActive;
+			const targetSec = active.inAssetTime / 1000;
+			if (Math.abs(video.currentTime - targetSec) > 0.01) {
+				video.currentTime = targetSec;
 			}
-
-			const elapsedMs = timestamp - startTime;
-			let currentPlayheadMs = startPlayheadMs + elapsedMs;
-
+			publish(timeMs);
+			play();
+		};
+		const leaveClip = (timestamp: number) => {
+			if (!active) return;
 			const compiler = useCompositionStore.getState().compiler;
-			const maxTimelineMs = compiler ? compiler.getPlaybackEndMs() : 0;
-
-			if (maxTimelineMs > 0 && currentPlayheadMs >= maxTimelineMs) {
-				if (loop && compiler) {
-					currentPlayheadMs = restartFromBeginning(compiler, timestamp);
-				} else {
-					const stopMs = Math.max(0, maxTimelineMs - 1);
-					setPlayheadMs(stopMs, "playback");
-					useCompositionStore.getState().computeActiveBlock(stopMs);
-					setIsPlaying(false);
-					rafOwnsPlaybackRef.current = false;
-					video.pause();
-					rafId = null;
-					return;
-				}
+			const endMs = active.visibleEnd;
+			if (compiler?.getActiveVideoBlock(endMs)) {
+				navigate(endMs);
+				return;
 			}
-
-			setPlayheadMs(currentPlayheadMs, "playback");
-			useCompositionStore.getState().computeActiveBlock(currentPlayheadMs);
-
-			const activeBlock = compiler?.getActiveVideoBlock(currentPlayheadMs);
-
-			if (!activeBlock && compiler) {
-				const deadZoneStop = getDeadZoneStopMs(compiler, currentPlayheadMs);
-				if (deadZoneStop !== null) {
-					setPlayheadMs(deadZoneStop, "playback");
-					useCompositionStore.getState().computeActiveBlock(deadZoneStop);
-					setIsPlaying(false);
-					rafOwnsPlaybackRef.current = false;
-					video.pause();
-					rafId = null;
-					return;
-				}
+			if (compiler?.getNextVideoBlock(endMs)) {
+				active = null;
+				pendingGapMs = null;
+				gapClock = { originMs: endMs, originTimestamp: timestamp };
+				video.pause();
+				publish(endMs);
+				return;
 			}
-
-			if (activeBlock) {
-				const trimStart = activeBlock.block.trimStartMs || 0;
-				const maxAssetSec =
-					(trimStart + activeBlock.block.durationMs) / 1000 - 0.001;
-				const targetVideoTime = Math.min(
-					activeBlock.inAssetTime / 1000,
-					maxAssetSec,
-				);
-				const stopTimelineMs = Math.max(0, activeBlock.visibleEnd - 1);
-
-				if (video.currentTime > maxAssetSec + 0.05) {
-					video.currentTime = Math.max(trimStart / 1000, maxAssetSec);
-					setPlayheadMs(stopTimelineMs, "playback");
-					useCompositionStore.getState().computeActiveBlock(stopTimelineMs);
-					setIsPlaying(false);
-					rafOwnsPlaybackRef.current = false;
-					video.pause();
-					rafId = null;
-					return;
-				}
-
-				if (Math.abs(video.currentTime - targetVideoTime) > 0.1) {
-					video.currentTime = targetVideoTime;
-				}
-
-				if (video.paused) {
-					video.play().catch(() => {});
-				}
-			} else {
-				const nextBlock = compiler?.getNextVideoBlock(currentPlayheadMs);
-
-				if (nextBlock) {
-					const targetTimelineMs = nextBlock.visibleStart;
-					startTime = timestamp;
-					startPlayheadMs = targetTimelineMs;
-					currentPlayheadMs = targetTimelineMs;
-					setPlayheadMs(currentPlayheadMs, "playback");
-					useCompositionStore.getState().computeActiveBlock(currentPlayheadMs);
-					video.currentTime = nextBlock.inAssetTime / 1000;
-					if (video.paused) {
-						video.play().catch(() => {});
+			if (loop && compiler) navigate(0);
+			else stop(endMs - 1);
+		};
+		const update = (timestamp: number) => {
+			if (disposed || !usePlayheadStore.getState().isPlaying) return;
+			if (pendingGapMs !== null) {
+				gapClock = { originMs: pendingGapMs, originTimestamp: timestamp };
+				pendingGapMs = null;
+				active = null;
+			}
+			if (gapClock) {
+				const compiler = useCompositionStore.getState().compiler;
+				const end = compiler?.getPlaybackEndMs() ?? 0;
+				const nextStart = compiler?.getNextVideoBlock(
+					gapClock.originMs,
+				)?.visibleStart;
+				const boundary =
+					nextStart === undefined ? end : Math.min(nextStart, end);
+				const timeMs =
+					gapClock.originMs + (timestamp - gapClock.originTimestamp);
+				if (timeMs >= boundary) {
+					gapClock = null;
+					if (timeMs >= end || end <= 0) {
+						if (loop && end > 0) navigate(0);
+						else stop(Math.max(0, end - 1));
+					} else {
+						navigate(Math.min(timeMs, Math.max(0, end - 1)));
 					}
-				} else if (!video.paused) {
-					video.pause();
+				} else {
+					const visibleMs = Math.max(0, timeMs);
+					setLivePlayheadMs(visibleMs);
+					if (timestamp - lastPublish >= 50) {
+						publish(visibleMs);
+						lastPublish = timestamp;
+					}
+				}
+				schedule();
+				return;
+			}
+			if (active && !video.seeking) {
+				const timeMs =
+					active.visibleStart +
+					video.currentTime * 1000 -
+					(active.block.trimStartMs ?? 0);
+				if (timeMs >= active.visibleEnd || video.ended) leaveClip(timestamp);
+				else {
+					const visibleMs = Math.max(active.visibleStart, timeMs);
+					setLivePlayheadMs(visibleMs);
+					if (timestamp - lastPublish >= 50) {
+						// store updates at 20 Hz, independently of native video frame delivery.
+						publish(visibleMs);
+						lastPublish = timestamp;
+					}
 				}
 			}
-
-			rafId = requestAnimationFrame(updatePlayback);
+			schedule();
 		};
-
-		if (isPlaying) {
-			rafId = requestAnimationFrame(updatePlayback);
-		} else {
+		const onError = () => usePlayheadStore.getState().setIsPlaying(false);
+		let seekedAfterStop = false;
+		const unsubscribe = usePlayheadStore.subscribe((state, previous) => {
+			if (publishing || state.playheadMs === previous.playheadMs) return;
+			if (state.isPlaying) navigate(state.playheadMs);
+			else seekedAfterStop = true;
+		});
+		// the store lags the decoder by up to one publish interval; leave the
+		// playhead on the exact frame we stopped on so pausing never re-seeks,
+		// unless something already moved it (e.g. pause-and-scrub in one gesture)
+		const settle = () => {
+			if (!active || video.seeking || seekedAfterStop) return;
+			if (video.getAttribute("src") !== videoSrc) return;
+			const timeMs =
+				active.visibleStart +
+				video.currentTime * 1000 -
+				(active.block.trimStartMs ?? 0);
+			publish(
+				Math.min(active.visibleEnd - 1, Math.max(active.visibleStart, timeMs)),
+			);
+		};
+		video.addEventListener("error", onError);
+		navigate(usePlayheadStore.getState().playheadMs);
+		rafId = requestAnimationFrame(update);
+		return () => {
+			disposed = true;
+			cancelAnimationFrame(rafId);
+			unsubscribe();
+			video.removeEventListener("error", onError);
 			video.pause();
-		}
-
-		return () => {
-			if (rafId !== null) cancelAnimationFrame(rafId);
+			settle();
 		};
-	}, [videoSrc, isPlaying, loop, setIsPlaying, setPlayheadMs]);
-
-	useEffect(() => {
-		if (!videoRef.current || !videoSrc) return;
-		const video = videoRef.current;
-
-		const handleEnded = () => {
-			if (rafOwnsPlaybackRef.current) return;
-			const compiler = useCompositionStore.getState().compiler;
-			const stopMs = compiler
-				? Math.max(0, compiler.getPlaybackEndMs() - 1)
-				: 0;
-			setPlayheadMs(stopMs, "playback");
-			setIsPlaying(false);
-		};
-
-		const handleError = (e: Event) => {
-			console.error("Video playback error:", e);
-			setIsPlaying(false);
-		};
-
-		video.addEventListener("ended", handleEnded);
-		video.addEventListener("error", handleError);
-		return () => {
-			video.removeEventListener("ended", handleEnded);
-			video.removeEventListener("error", handleError);
-		};
-	}, [videoSrc, setIsPlaying, setPlayheadMs]);
+	}, [videoSrc, isPlaying, loop]);
 
 	return { videoRef };
 };

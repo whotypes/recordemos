@@ -29,7 +29,7 @@ export const useVideoUpload = (projectId?: Id<"projects">) => {
 		cloudUploadEnabled,
 	} = useVideoPlayerStore();
 
-	const { setPlayheadMs } = usePlayheadStore();
+	const setPlayheadMs = usePlayheadStore((state) => state.setPlayheadMs);
 	const { initializeLocalTimeline } = useLocalTimelineStore();
 
 	const uploadFile = useUploadFile(api.assets);

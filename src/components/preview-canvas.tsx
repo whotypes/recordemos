@@ -2,6 +2,7 @@
 
 import { BrowserFrame } from "@/components/browser-frame";
 import { useTheme } from "@/components/theme-provider";
+import { Button } from "@/components/ui/button";
 import {
 	Dropzone,
 	DropZoneArea,
@@ -10,12 +11,20 @@ import {
 	InfiniteProgress,
 	useDropzone,
 } from "@/components/ui/dropzone";
+import {
+	Empty,
+	EmptyContent,
+	EmptyDescription,
+	EmptyHeader,
+	EmptyMedia,
+	EmptyTitle,
+} from "@/components/ui/empty";
 import { useCompositionStore } from "@/lib/composition-store";
 import { DEFAULT_UNSPLASH_PHOTO_URLS } from "@/lib/constants";
 import { useFrameOptionsStore } from "@/lib/frame-options-store";
+import { useRecordingIngest } from "@/lib/hooks/use-recording-ingest";
+import { useScreenRecorder } from "@/lib/hooks/use-screen-recorder";
 import { useVideoUpload } from "@/lib/hooks/use-video-upload";
-import { usePlayheadStore } from "@/lib/playhead-store";
-import { seekPreviewVideo } from "@/lib/seek-preview";
 import { isValidDuration } from "@/lib/video-metadata";
 import { useTimelineDurationStore } from "@/lib/timeline-duration-store";
 import { cn } from "@/lib/utils";
@@ -26,10 +35,11 @@ import {
 	useVideoPlayerStore,
 } from "@/lib/video-player-store";
 import { gradients } from "@/presets/gradients";
-import { CloudUploadIcon } from "lucide-react";
+import { CloudUploadIcon, Monitor } from "lucide-react";
 import type { Id } from "convex/_generated/dataModel";
+import { useShallow } from "zustand/react/shallow";
 import type React from "react";
-import { useCallback, useEffect, useMemo } from "react";
+import { memo, useCallback, useEffect, useMemo } from "react";
 
 interface PreviewCanvasProps {
 	videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -47,10 +57,7 @@ const getAspectRatioDimensions = (ratio: string) => {
 	return ratios[ratio] || "aspect-video";
 };
 
-export default function PreviewCanvas({
-	videoRef,
-	projectId,
-}: PreviewCanvasProps) {
+function PreviewCanvas({ videoRef, projectId }: PreviewCanvasProps) {
 	const { theme } = useTheme();
 	const {
 		backgroundColor,
@@ -84,8 +91,24 @@ export default function PreviewCanvas({
 	const effectiveVideoSrc = videoSrc;
 	const { selectedFrame, frameRoundness, arcDarkMode, frameHeight } =
 		useFrameOptionsStore();
-	const { activeVideoBlock } = useCompositionStore();
+	const activeVideoBlock = useCompositionStore(
+		useShallow((state) => {
+			const block = state.activeVideoBlock;
+			return block
+				? {
+						...block.transforms,
+						cropX: block.cropRect?.x,
+						cropY: block.cropRect?.y,
+						cropWidth: block.cropRect?.width,
+						cropHeight: block.cropRect?.height,
+					}
+				: null;
+		}),
+	);
 	const { uploadVideoFile } = useVideoUpload(projectId);
+	const { startScreenRecord, stopScreenRecord, isRecording } =
+		useScreenRecorder();
+	const { isIngestingRecording } = useRecordingIngest(projectId);
 
 	// React to theme changes and update background accordingly
 	useEffect(() => {
@@ -175,22 +198,13 @@ export default function PreviewCanvas({
 
 	setClearFileStatusesRef(dropzone.clearFileStatuses);
 
-	const playheadMs = usePlayheadStore((state) => state.playheadMs);
-	const isPlaying = usePlayheadStore((state) => state.isPlaying);
-
-	// Sync video to playhead when paused (scrub/trim updates playhead elsewhere too)
-	useEffect(() => {
-		if (!videoRef.current || isPlaying) return;
-		seekPreviewVideo(videoRef.current, playheadMs);
-	}, [playheadMs, isPlaying, videoRef]);
-
 	// Apply transforms from the active video block (memoized to prevent recalculation)
 	const videoTransforms = useMemo(() => {
 		if (!activeVideoBlock) return {};
 
 		return {
-			transform: `scale(${activeVideoBlock.transforms.scale}) translateX(${activeVideoBlock.transforms.x}px) translateY(${activeVideoBlock.transforms.y}px) rotateZ(${activeVideoBlock.transforms.rotation}deg)`,
-			opacity: activeVideoBlock.transforms.opacity,
+			transform: `scale(${activeVideoBlock.scale}) translateX(${activeVideoBlock.x}px) translateY(${activeVideoBlock.y}px) rotateZ(${activeVideoBlock.rotation}deg)`,
+			opacity: activeVideoBlock.opacity,
 			willChange: "transform",
 			backfaceVisibility: "hidden" as const,
 			perspective: 1000,
@@ -352,9 +366,9 @@ export default function PreviewCanvas({
 								data-export-preview-video-plane
 								className="w-full h-full overflow-hidden"
 								style={
-									activeVideoBlock?.cropRect
+									activeVideoBlock?.cropX !== undefined
 										? {
-												clipPath: `inset(${activeVideoBlock.cropRect.y}% ${100 - activeVideoBlock.cropRect.x - activeVideoBlock.cropRect.width}% ${100 - activeVideoBlock.cropRect.y - activeVideoBlock.cropRect.height}% ${activeVideoBlock.cropRect.x}%)`,
+												clipPath: `inset(${activeVideoBlock.cropY ?? 0}% ${100 - activeVideoBlock.cropX - (activeVideoBlock.cropWidth ?? 100)}% ${100 - (activeVideoBlock.cropY ?? 0) - (activeVideoBlock.cropHeight ?? 100)}% ${activeVideoBlock.cropX}%)`,
 												...borderRadiusStyles,
 											}
 										: borderRadiusStyles
@@ -390,6 +404,42 @@ export default function PreviewCanvas({
 									/>
 								</div>
 							</div>
+						) : isRecording ? (
+							<div
+								className="flex h-full w-full flex-col items-center justify-center gap-4 border-2 border-dashed border-destructive/30 bg-destructive/5 p-10 text-center"
+								style={borderRadiusStyles}
+							>
+								<span className="relative flex size-3">
+									<span className="absolute inline-flex size-full animate-ping rounded-full bg-red-500 opacity-75" />
+									<span className="relative inline-flex size-3 rounded-full bg-red-500" />
+								</span>
+								<p className="text-base font-medium text-foreground">
+									Recording screen…
+								</p>
+								<p className="text-sm text-muted-foreground">
+									Stop from the browser share bar or below when you&apos;re
+									done.
+								</p>
+								<Button
+									type="button"
+									variant="destructive"
+									size="sm"
+									onClick={stopScreenRecord}
+									aria-label="Stop recording"
+								>
+									Stop recording
+								</Button>
+							</div>
+						) : isIngestingRecording ? (
+							<div
+								className="flex h-full w-full flex-col items-center justify-center gap-3 border-2 border-dashed border-primary/30 bg-primary/5 p-10 text-center"
+								style={borderRadiusStyles}
+							>
+								<div className="size-10 animate-spin rounded-full border-4 border-primary border-t-transparent" />
+								<p className="text-base font-medium text-foreground">
+									Processing recording…
+								</p>
+							</div>
 						) : (
 							<Dropzone {...dropzone}>
 								<div className="h-full w-full">
@@ -399,37 +449,73 @@ export default function PreviewCanvas({
                         hover:bg-foreground/2 dark:hover:bg-foreground/3"
 										style={borderRadiusStyles}
 									>
-										<DropzoneTrigger className="flex flex-col items-center justify-center gap-4 bg-transparent h-full w-full p-10 text-center">
-											<div className="rounded-full bg-foreground/10 dark:bg-foreground/10 p-6 transition-all duration-200 group-hover/dropzone:bg-foreground/10 dark:group-hover/dropzone:bg-foreground/15">
-												<CloudUploadIcon className="size-10 text-foreground/40 dark:text-foreground/50 transition-colors duration-200 group-hover/dropzone:text-foreground/60 dark:group-hover/dropzone:text-foreground/70" />
-											</div>
-											<div className="flex flex-col gap-2">
-												<p className="text-base font-medium text-foreground/80 dark:text-foreground/90 transition-colors duration-200 group-hover/dropzone:text-foreground">
-													Drop video here or click to upload
-												</p>
-												<p className="text-sm text-foreground/50 dark:text-foreground/60">
-													Supports MP4, WebM, MOV, AVI, MKV (max 500MB)
-												</p>
-											</div>
-											{dropzone.fileStatuses.length > 0 && (
-												<div className="w-full max-w-md mt-4">
-													{dropzone.fileStatuses.map((file) => (
-														<div key={file.id} className="flex flex-col gap-2">
-															<div className="flex items-center justify-between text-sm">
-																<span className="text-foreground/60 dark:text-foreground/70 truncate flex-1 mr-2">
-																	{file.fileName}
-																</span>
-																<span className="text-xs text-foreground/50 dark:text-foreground/60">
-																	{(file.file.size / (1024 * 1024)).toFixed(2)}{" "}
-																	MB
-																</span>
-															</div>
-															<InfiniteProgress status={file.status} />
-														</div>
-													))}
+										<Empty className="h-full w-full min-w-0 border-0 p-8 md:p-10">
+											<EmptyHeader>
+												<EmptyMedia
+													variant="icon"
+													className="size-14 rounded-full bg-foreground/10 [&_svg:not([class*='size-'])]:size-7"
+												>
+													<Monitor className="text-foreground/50" />
+												</EmptyMedia>
+												<EmptyTitle className="text-base text-foreground/80 dark:text-foreground/90">
+													Record your screen
+												</EmptyTitle>
+												<EmptyDescription>
+													Or drop a video file here — MP4, WebM, MOV, AVI, MKV
+													(max 500MB)
+												</EmptyDescription>
+											</EmptyHeader>
+											<EmptyContent>
+												<div className="flex w-full flex-col items-stretch gap-2 sm:flex-row sm:justify-center">
+													<Button
+														type="button"
+														size="sm"
+														onClick={(e) => {
+															e.stopPropagation();
+															void startScreenRecord();
+														}}
+														aria-label="Record screen"
+													>
+														Record screen
+													</Button>
+													<DropzoneTrigger
+														className={cn(
+															"inline-flex h-9 cursor-pointer items-center justify-center rounded-lg border border-input bg-background px-3 py-2 text-sm font-medium ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground",
+														)}
+														aria-label="Upload video"
+														onClick={(e) => e.stopPropagation()}
+													>
+														<span className="inline-flex items-center gap-1.5">
+															<CloudUploadIcon className="size-3.5" />
+															Upload video
+														</span>
+													</DropzoneTrigger>
 												</div>
-											)}
-										</DropzoneTrigger>
+												{dropzone.fileStatuses.length > 0 && (
+													<div className="mt-2 w-full max-w-md">
+														{dropzone.fileStatuses.map((file) => (
+															<div
+																key={file.id}
+																className="flex flex-col gap-2"
+															>
+																<div className="flex items-center justify-between text-sm">
+																	<span className="mr-2 flex-1 truncate text-foreground/60 dark:text-foreground/70">
+																		{file.fileName}
+																	</span>
+																	<span className="text-xs text-foreground/50 dark:text-foreground/60">
+																		{(file.file.size / (1024 * 1024)).toFixed(
+																			2,
+																		)}{" "}
+																		MB
+																	</span>
+																</div>
+																<InfiniteProgress status={file.status} />
+															</div>
+														))}
+													</div>
+												)}
+											</EmptyContent>
+										</Empty>
 									</DropZoneArea>
 									<DropzoneMessage className="absolute bottom-4 left-1/2 -translate-x-1/2" />
 								</div>
@@ -441,3 +527,5 @@ export default function PreviewCanvas({
 		</div>
 	);
 }
+
+export default memo(PreviewCanvas);
