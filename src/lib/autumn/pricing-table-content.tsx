@@ -1,5 +1,5 @@
 import { type Product } from "autumn-js";
-import type { Customer } from "autumn-js/react";
+import type { Customer } from "autumn-js";
 
 export const getPricingTableContent = (
   product: Product,

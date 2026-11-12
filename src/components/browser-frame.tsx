@@ -131,8 +131,6 @@ export function BrowserFrame({
     macOsLightColor,
     hideButtons,
     hasButtonColor,
-    showStroke,
-    arcDarkMode,
     searchBarText,
   } = useFrameOptionsStore()
 

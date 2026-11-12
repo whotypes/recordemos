@@ -11,15 +11,15 @@ interface AddBlockModalProps {
   currentTime: number
 }
 
-export default function AddBlockModal({ isOpen, onClose, onAddBlock, currentTime }: AddBlockModalProps) {
+export default function AddBlockModal({ isOpen, onClose, onAddBlock }: AddBlockModalProps) {
   const [blockType, setBlockType] = useState<"zoom" | "pan" | "trim">("zoom")
   const [zoomLevel, setZoomLevel] = useState(1.5)
   const [trimStart, setTrimStart] = useState(0)
   const [trimEnd, setTrimEnd] = useState(3)
   const [cropX, setCropX] = useState(10)
   const [cropY, setCropY] = useState(10)
-  const [cropW, setCropW] = useState(80)
-  const [cropH, setCropH] = useState(80)
+  const [cropW] = useState(80)
+  const [cropH] = useState(80)
 
   const handleAdd = () => {
     const configs = {

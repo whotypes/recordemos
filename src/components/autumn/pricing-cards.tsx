@@ -115,8 +115,8 @@ export function ProPricingCards({ productDetails }: PricingCardsProps) {
 interface CombinedPricingCardProps {
 	basicPlan: Product;
 	proPlan?: Product;
-	customer: ReturnType<typeof useCustomer>['customer'];
-	checkout: ReturnType<typeof useCustomer>['checkout'];
+	customer: ReturnType<typeof useCustomer<readonly []>>['customer'];
+	checkout: ReturnType<typeof useCustomer<readonly []>>['checkout'];
 }
 
 function CombinedPricingCard({ basicPlan, proPlan, customer, checkout }: CombinedPricingCardProps) {
@@ -280,8 +280,8 @@ function CombinedPricingCard({ basicPlan, proPlan, customer, checkout }: Combine
 interface ProPricingCardProps {
 	basicPlan: Product;
 	proPlan: Product;
-	customer: ReturnType<typeof useCustomer>['customer'];
-	checkout: ReturnType<typeof useCustomer>['checkout'];
+	customer: ReturnType<typeof useCustomer<readonly []>>['customer'];
+	checkout: ReturnType<typeof useCustomer<readonly []>>['checkout'];
 }
 
 function ProPricingCard({ basicPlan, proPlan, customer, checkout }: ProPricingCardProps) {
