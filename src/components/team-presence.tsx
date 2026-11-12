@@ -32,6 +32,7 @@ export default function TeamPresence({ projectId, currentUserId }: TeamPresenceP
   const [copied, setCopied] = useState(false)
   const [selectedUsers, setSelectedUsers] = useState<Id<"users">[]>([])
   const { isSignedIn } = useAuth()
+  const now = Math.floor(Date.now() / 60_000) * 60_000
 
   const presence = useCollaborationStore((state) => state.presence)
   const setPresence = useCollaborationStore((state) => state.setPresence)
@@ -39,7 +40,7 @@ export default function TeamPresence({ projectId, currentUserId }: TeamPresenceP
   // Only query presence if user is authenticated and projectId exists
   const presenceList = useQuery(
     api.presence.listPresence,
-    projectId && isSignedIn ? { projectId } : "skip"
+    projectId && isSignedIn ? { projectId, now } : "skip"
   )
 
   // Only query users if authenticated
@@ -56,7 +57,7 @@ export default function TeamPresence({ projectId, currentUserId }: TeamPresenceP
   }, [presenceList, setPresence])
 
   const activeUsers = presence.filter((p) => p.userId !== currentUserId)
-  const shareUrl = `${window.location.origin}/studio?project=${projectId}`
+  const shareUrl = `${window.location.origin}/studio?projectId=${projectId}`
 
   const handleCopyLink = async () => {
     await navigator.clipboard.writeText(shareUrl)
@@ -79,7 +80,6 @@ export default function TeamPresence({ projectId, currentUserId }: TeamPresenceP
       for (const toUserId of selectedUsers) {
         await sendInvite({
           toUserId,
-          fromUserId: currentUserId,
           projectId,
         })
       }
@@ -196,7 +196,7 @@ export default function TeamPresence({ projectId, currentUserId }: TeamPresenceP
                 .map(u => ({
                   _id: u._id,
                   username: u.username,
-                  email: u.email,
+                  email: "",
                   image: u.image,
                 }))}
               selectedUsers={selectedUsers}

@@ -255,18 +255,14 @@ const DiscordIcon = (props: React.SVGProps<SVGSVGElement>) => (
     </svg>
 );
 
-import { useSignIn } from '@clerk/tanstack-react-start';
-import { Link } from '@tanstack/react-router';
-
-const modalSteps = [
-
-    { message: "Signing you in...", icon: <Loader className="w-12 h-12 text-primary animate-spin" /> },
-
-    { message: "Welcome back!", icon: <Gem className="w-12 h-12 text-green-500" /> }
-
-];
+import { useSignIn, useSignUp } from '@clerk/tanstack-react-start';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { DEV_EMAIL_CODE, devSignInWithEmailCode } from '@/lib/dev-email-session';
 
 const TEXT_LOOP_INTERVAL = 1.5;
+
+type AuthMode = "sign-in" | "sign-up";
+type AuthStep = "email" | "password" | "code";
 
 const DefaultLogo = () => (<img src="/rd_logo.png" alt="Record Demos" className="size-16 dark:brightness-75 before" />);
 
@@ -280,16 +276,22 @@ interface SignInComponentProps {
 
 export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDemos" }: SignInComponentProps) => {
 
-    const { signIn, isLoaded, setActive } = useSignIn();
+    const navigate = useNavigate();
+    const { signIn, fetchStatus } = useSignIn();
+    const { signUp, fetchStatus: signUpFetchStatus } = useSignUp();
+    const authReady = fetchStatus !== "fetching" && signUpFetchStatus !== "fetching";
 
     const signInWith = (strategy: 'oauth_google' | 'oauth_github' | 'oauth_discord') => {
-        if (!isLoaded || !signIn) return;
+        if (!authReady) return;
 
         return signIn
-            .authenticateWithRedirect({
+            .sso({
                 strategy,
-                redirectUrl: '/sign-in/sso-callback',
-                redirectUrlComplete: '/studio',
+                redirectCallbackUrl: '/sign-in/sso-callback',
+                redirectUrl: '/studio',
+            })
+            .then(({ error }) => {
+                if (error) console.error('OAuth error:', error);
             })
             .catch((err: unknown) => {
                 console.error('OAuth error:', err);
@@ -302,7 +304,11 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
     const [showPassword, setShowPassword] = useState(false);
 
-    const [authStep, setAuthStep] = useState("email");
+    const [authMode, setAuthMode] = useState<AuthMode>("sign-in");
+
+    const [authStep, setAuthStep] = useState<AuthStep>("email");
+
+    const [code, setCode] = useState("");
 
     const [modalStatus, setModalStatus] = useState<'closed' | 'loading' | 'error' | 'success'>('closed');
 
@@ -314,7 +320,27 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
     const isPasswordValid = password.length >= 6;
 
+    const isCodeValid = code.trim().length >= 6;
+
     const passwordInputRef = useRef<HTMLInputElement>(null);
+
+    const codeInputRef = useRef<HTMLInputElement>(null);
+
+    const loadingMessage = authStep === "code"
+        ? "Checking your code..."
+        : authMode === "sign-up"
+            ? "Creating your account..."
+            : "Signing you in...";
+
+    const successMessage = authMode === "sign-up" ? "Account created." : "Welcome back!";
+
+    const modalSteps = [
+
+        { message: loadingMessage, icon: <Loader className="w-12 h-12 text-primary animate-spin" /> },
+
+        { message: successMessage, icon: <Gem className="w-12 h-12 text-green-500" /> },
+
+    ];
 
     const fireSideCanons = () => {
 
@@ -334,39 +360,210 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
     };
 
+    const showAuthError = (message: string) => {
+        setModalErrorMessage(message);
+        setModalStatus('error');
+    };
+
+    const clerkMessage = (error: { longMessage?: string; message: string }) =>
+        error.longMessage || error.message;
+
+    const goToStudio = ({ decorateUrl }: { decorateUrl: (url: string) => string }) => {
+        const url = decorateUrl("/studio");
+        if (url.startsWith("http")) {
+            window.location.href = url;
+            return;
+        }
+        void navigate({ to: "/studio", search: { projectId: undefined } });
+    };
+
+    const finishSignUp = async () => {
+        if (signUp.missingFields.includes("legal_accepted")) {
+            const accepted = await signUp.update({ legalAccepted: true });
+            if (accepted.error) {
+                showAuthError(clerkMessage(accepted.error));
+                return;
+            }
+        }
+
+        if (signUp.unverifiedFields.includes("email_address")) {
+            const sent = await signUp.verifications.sendEmailCode();
+            if (sent.error) {
+                showAuthError(clerkMessage(sent.error));
+                return;
+            }
+            setCode("");
+            setModalStatus("closed");
+            setAuthStep("code");
+            return;
+        }
+
+        if (signUp.isTransferable) {
+            setAuthMode("sign-in");
+            setAuthStep("password");
+            showAuthError("That email already has an account. Enter the password to sign in.");
+            return;
+        }
+
+        if (signUp.status !== "complete") {
+            showAuthError("Additional details are required to finish creating this account.");
+            return;
+        }
+
+        const finalized = await signUp.finalize({ navigate: goToStudio });
+        if (finalized.error) {
+            showAuthError(clerkMessage(finalized.error));
+            return;
+        }
+
+        fireSideCanons();
+        setModalStatus("success");
+    };
+
+    const handleSignIn = async () => {
+        const { error } = await signIn.password({
+            identifier: email,
+            password,
+        });
+
+        if (error) {
+            showAuthError(clerkMessage(error));
+            return;
+        }
+
+        if (signIn.status !== "complete") {
+            showAuthError("Additional verification is required to finish signing in.");
+            return;
+        }
+
+        const finalized = await signIn.finalize({ navigate: goToStudio });
+        if (finalized.error) {
+            showAuthError(clerkMessage(finalized.error));
+            return;
+        }
+
+        fireSideCanons();
+        setModalStatus("success");
+    };
+
+    const handleSignUp = async () => {
+        if (import.meta.env.DEV) {
+            setCode("");
+            setModalStatus("closed");
+            setAuthStep("code");
+            return;
+        }
+
+        const { error } = await signUp.password({
+            emailAddress: email,
+            password,
+        });
+
+        if (error) {
+            showAuthError(clerkMessage(error));
+            return;
+        }
+
+        await finishSignUp();
+    };
+
+    const handDevSession = async () => {
+        if (signUp.emailAddress?.toLowerCase() === email.trim().toLowerCase()) {
+            await signUp.password({
+                emailAddress: `dev-release-${crypto.randomUUID()}@example.com`,
+                password: "dev-release-pass",
+            });
+        }
+        await signUp.reset();
+
+        const { ticket } = await devSignInWithEmailCode({
+            data: { email: email.trim(), password, code: DEV_EMAIL_CODE },
+        });
+        const { error } = await signIn.ticket({ ticket });
+        if (error) {
+            showAuthError(clerkMessage(error));
+            return;
+        }
+        if (signIn.status !== "complete") {
+            showAuthError("Dev sign-in needs another step before a session can start.");
+            return;
+        }
+
+        const finalized = await signIn.finalize({ navigate: goToStudio });
+        if (finalized.error) {
+            showAuthError(clerkMessage(finalized.error));
+            return;
+        }
+
+        fireSideCanons();
+        setModalStatus("success");
+    };
+
+    const handleVerifyCode = async () => {
+        if (import.meta.env.DEV) {
+            if (code.trim() !== DEV_EMAIL_CODE) {
+                showAuthError(`In dev, the email code is ${DEV_EMAIL_CODE}.`);
+                return;
+            }
+            await handDevSession();
+            return;
+        }
+
+        const { error } = await signUp.verifications.verifyEmailCode({
+            code: code.trim(),
+        });
+
+        if (error) {
+            showAuthError(clerkMessage(error));
+            return;
+        }
+
+        await finishSignUp();
+    };
+
+    const handleResendCode = async () => {
+        if (!authReady) return;
+        setModalStatus("loading");
+        const sent = await signUp.verifications.sendEmailCode();
+        if (sent.error) {
+            showAuthError(clerkMessage(sent.error));
+            return;
+        }
+        setModalStatus("closed");
+    };
+
     const handleFinalSubmit = async (e: React.FormEvent) => {
 
         e.preventDefault();
 
-        if (modalStatus !== 'closed' || authStep !== 'password' || !isLoaded) return;
+        if (modalStatus !== 'closed' || !authReady) return;
+        if (authStep === 'email') {
+            handleProgressStep();
+            return;
+        }
+        if (authStep === 'password' && !isPasswordValid) return;
+        if (authStep === 'code' && !isCodeValid) return;
 
         try {
 
             setModalStatus('loading');
 
-            const result = await signIn.create({
-
-                identifier: email,
-
-                password,
-
-            });
-
-            if (result.status === 'complete') {
-
-                await setActive({ session: result.createdSessionId });
-
-                fireSideCanons();
-
-                setModalStatus('success');
-
+            if (authStep === "code") {
+                await handleVerifyCode();
+                return;
             }
 
-        } catch (err: any) {
+            if (authMode === "sign-up") {
+                await handleSignUp();
+                return;
+            }
 
-            setModalErrorMessage(err.errors?.[0]?.message || 'Something went wrong. Please try again.');
+            await handleSignIn();
 
-            setModalStatus('error');
+        } catch (err: unknown) {
+
+            const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+            showAuthError(message);
 
         }
 
@@ -396,8 +593,23 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
     const handleGoBack = () => {
 
+        if (authStep === 'code') {
+            setAuthStep('password');
+            return;
+        }
+
         if (authStep === 'password') setAuthStep('email');
 
+    };
+
+    const switchAuthMode = (mode: AuthMode) => {
+        setAuthMode(mode);
+        setAuthStep("email");
+        setPassword("");
+        setCode("");
+        setModalStatus("closed");
+        setModalErrorMessage("");
+        void signUp.reset();
     };
 
     const closeModal = () => {
@@ -411,6 +623,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
     useEffect(() => {
 
         if (authStep === 'password') setTimeout(() => passwordInputRef.current?.focus(), 500);
+        if (authStep === 'code') setTimeout(() => codeInputRef.current?.focus(), 500);
 
     }, [authStep]);
 
@@ -518,6 +731,8 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
                 <div className="absolute inset-0 z-0"><GradientBackground /></div>
                 <div className="absolute inset-0 z-0 bg-black/70"></div>
 
+                <div id="clerk-captcha" />
+
                 <fieldset disabled={modalStatus !== 'closed'} className="relative z-10 flex flex-col items-center gap-8 w-[280px] mx-auto p-4">
 
                     <AnimatePresence mode="wait">
@@ -526,7 +741,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
                             <BlurFade delay={0} className="w-full flex justify-center"><div className="flex items-center gap-2">{logo}<h1 className="text-base font-bold text-foreground">{brandName}</h1></div></BlurFade>
 
-                            <BlurFade delay={0.25 * 1} className="w-full"><div className="text-center"><p className="font-light text-4xl sm:text-5xl md:text-6xl tracking-tight text-foreground whitespace-nowrap">Welcome back</p></div></BlurFade>
+                            <BlurFade delay={0.25 * 1} className="w-full"><div className="text-center"><p className="font-light text-4xl sm:text-5xl md:text-6xl tracking-tight text-foreground whitespace-nowrap">{authMode === "sign-up" ? "Create account" : "Welcome back"}</p></div></BlurFade>
 
                             <BlurFade delay={0.25 * 2}><p className="text-sm font-light text-muted-foreground">Continue with</p></BlurFade>
 
@@ -536,7 +751,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
                                     contentClassName="flex items-center justify-center gap-2"
                                     size="sm"
                                     onClick={() => signInWith('oauth_google')}
-                                    disabled={!isLoaded}
+                                    disabled={!authReady}
                                 >
                                     <GoogleIcon />
                                     <span className="font-semibold text-foreground">Google</span>
@@ -546,7 +761,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
                                     contentClassName="flex items-center justify-center gap-2"
                                     size="sm"
                                     onClick={() => signInWith('oauth_github')}
-                                    disabled={!isLoaded}
+                                    disabled={!authReady}
                                 >
                                     <GitHubIcon />
                                     <span className="font-semibold text-foreground">GitHub</span>
@@ -556,7 +771,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
                                     contentClassName="flex items-center justify-center gap-2"
                                     size="sm"
                                     onClick={() => signInWith('oauth_discord')}
-                                    disabled={!isLoaded}
+                                    disabled={!authReady}
                                 >
                                     <DiscordIcon />
                                     <span className="font-semibold text-foreground">Discord</span>
@@ -572,9 +787,19 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
                             <BlurFade delay={0} className="w-full flex justify-center"><div className="flex items-center gap-2">{logo}<h1 className="text-base font-bold text-foreground">{brandName}</h1></div></BlurFade>
 
-                            <BlurFade delay={0.25 * 1} className="w-full"><div className="text-center"><p className="font-serif font-light text-4xl sm:text-5xl tracking-tight text-foreground whitespace-nowrap">Enter your password</p></div></BlurFade>
+                            <BlurFade delay={0.25 * 1} className="w-full"><div className="text-center"><p className="font-serif font-light text-4xl sm:text-5xl tracking-tight text-foreground whitespace-nowrap">{authMode === "sign-up" ? "Choose a password" : "Enter your password"}</p></div></BlurFade>
 
-                            <BlurFade delay={0.25 * 1}><p className="text-sm font-medium text-muted-foreground">Welcome back! Please enter your password to continue.</p></BlurFade>
+                            <BlurFade delay={0.25 * 1}><p className="text-sm font-medium text-muted-foreground">{authMode === "sign-up" ? (import.meta.env.DEV ? `Use at least 6 characters. The dev code on the next step is ${DEV_EMAIL_CODE}.` : "Use at least 6 characters. We'll email a code if this address needs to be confirmed.") : "Welcome back! Please enter your password to continue."}</p></BlurFade>
+
+                        </motion.div>}
+
+                        {authStep === "code" && <motion.div key="code-title" initial={{ y: 6, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3, ease: "easeOut" }} className="w-full flex flex-col items-center text-center gap-4">
+
+                            <BlurFade delay={0} className="w-full flex justify-center"><div className="flex items-center gap-2">{logo}<h1 className="text-base font-bold text-foreground">{brandName}</h1></div></BlurFade>
+
+                            <BlurFade delay={0.25 * 1} className="w-full"><div className="text-center"><p className="font-serif font-light text-4xl sm:text-5xl tracking-tight text-foreground whitespace-nowrap">{import.meta.env.DEV ? "Dev code" : "Check your email"}</p></div></BlurFade>
+
+                            <BlurFade delay={0.25 * 1}><p className="text-sm font-medium text-muted-foreground">{import.meta.env.DEV ? `Type ${DEV_EMAIL_CODE}. This creates the account and signs you in.` : `Enter the code sent to ${email}.`}</p></BlurFade>
 
                         </motion.div>}
 
@@ -604,7 +829,7 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
                                             <div className={cn("relative z-10 flex-shrink-0 flex items-center justify-center overflow-hidden transition-all duration-300 ease-in-out", email.length > 20 && authStep === 'email' ? "w-0 px-0" : "w-10 pl-2")}><Mail className="h-5 w-5 text-foreground/80 flex-shrink-0" /></div>
 
-                                            <input type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} onKeyDown={handleKeyDown} className={cn("relative z-10 h-full w-0 flex-grow bg-transparent text-foreground placeholder:text-foreground/60 focus:outline-none transition-[padding-right] duration-300 ease-in-out delay-300", isEmailValid && authStep === 'email' ? "pr-2" : "pr-0")} />
+                                            <input type="email" placeholder="Email" value={email} readOnly={authStep !== "email"} onChange={(e) => setEmail(e.target.value)} onKeyDown={handleKeyDown} className={cn("relative z-10 h-full w-0 flex-grow bg-transparent text-foreground placeholder:text-foreground/60 focus:outline-none transition-[padding-right] duration-300 ease-in-out delay-300", isEmailValid && authStep === 'email' ? "pr-2" : "pr-0")} />
 
                                             <div className={cn("relative z-10 flex-shrink-0 overflow-hidden transition-all duration-300 ease-in-out", isEmailValid && authStep === 'email' ? "w-10 pr-1" : "w-0")}><GlassButton type="button" onClick={handleProgressStep} size="icon" aria-label="Continue with email" contentClassName="text-foreground/80 hover:text-foreground"><ArrowRight className="w-5 h-5" /></GlassButton></div>
 
@@ -621,14 +846,23 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
                                                     <hr className="w-full border-border" />
                                                 </div>
                                             </BlurFade>
-                                            <BlurFade delay={authStep === 'email' ? 0.25 * 7 : 0} inView={true} className="w-full mt-2 flex justify-center">
-                                                <Link
-                                                    search={{ projectId: "" }}
-                                                    to='/studio'
+                                            <BlurFade delay={authStep === 'email' ? 0.25 * 7 : 0} inView={true} className="w-full mt-2 flex flex-col items-center gap-3">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => switchAuthMode(authMode === "sign-up" ? "sign-in" : "sign-up")}
                                                     className="text-xs text-muted-foreground hover:text-foreground transition-colors underline-offset-4 hover:underline text-center"
                                                 >
-                                                    Don't want to create an account?
-                                                </Link>
+                                                    {authMode === "sign-up" ? "Already have an account? Sign in" : "Need an account? Create one with email"}
+                                                </button>
+                                                {authMode === "sign-in" && (
+                                                    <Link
+                                                        search={{ projectId: "" }}
+                                                        to='/studio'
+                                                        className="text-xs text-muted-foreground hover:text-foreground transition-colors underline-offset-4 hover:underline text-center"
+                                                    >
+                                                        Don't want to create an account?
+                                                    </Link>
+                                                )}
                                             </BlurFade>
                                         </>
                                     )}
@@ -659,11 +893,39 @@ export const SignInComponent = ({ logo = <DefaultLogo />, brandName = "RecordDem
 
                                                 <input ref={passwordInputRef} type={showPassword ? "text" : "password"} placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} className="relative z-10 h-full w-0 flex-grow bg-transparent text-foreground placeholder:text-foreground/60 focus:outline-none" />
 
-                                                <div className={cn("relative z-10 flex-shrink-0 overflow-hidden transition-all duration-300 ease-in-out", isPasswordValid ? "w-10 pr-1" : "w-0")}><GlassButton type="submit" size="icon" aria-label="Sign in" contentClassName="text-foreground/80 hover:text-foreground"><ArrowRight className="w-5 h-5" /></GlassButton></div>
+                                                <div className={cn("relative z-10 flex-shrink-0 overflow-hidden transition-all duration-300 ease-in-out", isPasswordValid ? "w-10 pr-1" : "w-0")}><GlassButton type="submit" size="icon" aria-label={authMode === "sign-up" ? "Create account" : "Sign in"} contentClassName="text-foreground/80 hover:text-foreground"><ArrowRight className="w-5 h-5" /></GlassButton></div>
 
                                             </div></div>
 
                                         </div>
+
+                                        <BlurFade inView delay={0.2}><button type="button" onClick={handleGoBack} className="mt-4 flex items-center gap-2 text-sm text-foreground/70 hover:text-foreground transition-colors"><ArrowLeft className="w-4 h-4" /> Go back</button></BlurFade>
+
+                                    </BlurFade>}
+
+                                    {authStep === "code" && <BlurFade key="code-field" className="w-full">
+
+                                        <div className="glass-input-wrap w-full"><div className="glass-input">
+
+                                            <span className="glass-input-text-area"></span>
+
+                                            <input
+                                                ref={codeInputRef}
+                                                type="text"
+                                                inputMode="numeric"
+                                                autoComplete="one-time-code"
+                                                maxLength={6}
+                                                placeholder={import.meta.env.DEV ? DEV_EMAIL_CODE : "Email code"}
+                                                value={code}
+                                                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                                                className="relative z-10 h-full w-0 flex-grow bg-transparent px-4 text-foreground placeholder:text-foreground/60 focus:outline-none"
+                                            />
+
+                                            <div className={cn("relative z-10 flex-shrink-0 overflow-hidden transition-all duration-300 ease-in-out", isCodeValid ? "w-10 pr-1" : "w-0")}><GlassButton type="submit" size="icon" aria-label="Verify email code" contentClassName="text-foreground/80 hover:text-foreground"><ArrowRight className="w-5 h-5" /></GlassButton></div>
+
+                                        </div></div>
+
+                                        {!import.meta.env.DEV && <button type="button" onClick={() => void handleResendCode()} className="mt-4 text-sm text-foreground/70 hover:text-foreground transition-colors">Resend code</button>}
 
                                         <BlurFade inView delay={0.2}><button type="button" onClick={handleGoBack} className="mt-4 flex items-center gap-2 text-sm text-foreground/70 hover:text-foreground transition-colors"><ArrowLeft className="w-4 h-4" /> Go back</button></BlurFade>
 

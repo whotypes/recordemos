@@ -46,7 +46,7 @@ import {
 } from "@/components/ui/tooltip"
 import { useVideoOptionsStore } from "@/lib/video-options-store"
 import { useVideoPlayerStore } from "@/lib/video-player-store"
-import { SignedIn, SignedOut, useAuth, useClerk, useUser } from "@clerk/tanstack-react-start"
+import { Show, useAuth, useClerk, useUser } from "@clerk/tanstack-react-start"
 import { Link as RouterLink, useLocation } from "@tanstack/react-router"
 import { useCustomer } from "autumn-js/react"
 import {
@@ -56,7 +56,6 @@ import {
   Edit,
   Eye,
   LogOut,
-  Settings,
   Trash2,
   User
 } from "lucide-react"
@@ -146,15 +145,32 @@ function UserProfileDropdown({
   align?: "start" | "center" | "end"
   sizeClass?: string
 }) {
-  const { customer } = useCustomer({ errorOnNotFound: false })
+  const { customer, openBillingPortal } = useCustomer({ errorOnNotFound: false })
   const isPremium = customer?.products?.some((p) => p.id === PRODUCT_IDS.pro) ?? false
   const { user } = useUser()
   const clerk = useClerk()
   const [showDeleteDialog, setShowDeleteDialog] = React.useState(false)
   const [isDeleting, setIsDeleting] = React.useState(false)
+  const [isOpeningBilling, setIsOpeningBilling] = React.useState(false)
 
   const handleSignOut = async () => {
     await clerk.signOut({ redirectUrl: "/" })
+  }
+
+  const handleOpenProfile = () => {
+    clerk.openUserProfile()
+  }
+
+  const handleOpenBilling = async () => {
+    try {
+      setIsOpeningBilling(true)
+      await openBillingPortal({ returnUrl: window.location.href })
+    } catch (error) {
+      console.error("Error opening billing portal:", error)
+      toast.error("Failed to open billing portal. Please try again.")
+    } finally {
+      setIsOpeningBilling(false)
+    }
   }
 
   const handleDeleteAccount = async () => {
@@ -210,20 +226,23 @@ function UserProfileDropdown({
           </div>
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
-            <DropdownMenuItem className="flex items-center">
+            <DropdownMenuItem
+              onClick={handleOpenProfile}
+              className="cursor-pointer flex items-center"
+            >
               <User className="mr-2 h-4 w-4" />
               <span>Profile</span>
             </DropdownMenuItem>
             {isPremium && (
-              <DropdownMenuItem className="flex items-center">
+              <DropdownMenuItem
+                onClick={handleOpenBilling}
+                disabled={isOpeningBilling}
+                className="cursor-pointer flex items-center"
+              >
                 <CreditCard className="mr-2 h-4 w-4" />
-                <span>Billing</span>
+                <span>{isOpeningBilling ? "Opening…" : "Billing"}</span>
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem className="flex items-center">
-              <Settings className="mr-2 h-4 w-4" />
-              <span>Settings</span>
-            </DropdownMenuItem>
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={handleSignOut} className="cursor-pointer flex items-center">
@@ -395,7 +414,7 @@ interface StudioNavbarProps {
 }
 
 export default function StudioNavbar({ activeProjectId, currentUserId }: StudioNavbarProps) {
-  const Link: any = "a"
+  const Link = "a" as const
   const location = useLocation()
 
   const isLinkActive = (href: string): boolean => {
@@ -423,17 +442,17 @@ export default function StudioNavbar({ activeProjectId, currentUserId }: StudioN
             <NotificationsToggle userId={currentUserId ?? null} />
             <ThemeToggle />
           </div>
-          <SignedIn>
+          <Show when="signed-in">
             <UserProfileDropdown align="end" sizeClass="h-8 w-8" />
-          </SignedIn>
-          <SignedOut>
+          </Show>
+          <Show when="signed-out">
             <RouterLink
               to="/sign-in/$"
               className={buttonVariants({ size: "sm" })}
             >
               Sign In
             </RouterLink>
-          </SignedOut>
+          </Show>
         </div>
       </div>
       <div className="flex w-full items-center justify-start pb-1.5">

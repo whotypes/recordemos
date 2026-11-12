@@ -48,6 +48,7 @@ export default function NotificationsToggle({ userId }: NotificationsToggleProps
   const [isCarousel, setIsCarousel] = useState(true)
   const [open, setOpen] = useState(false)
   const navigate = useNavigate()
+  const now = Math.floor(Date.now() / 60_000) * 60_000
 
   const notifications = useCollaborationStore((state) => state.notifications)
   const pendingCount = useCollaborationStore((state) => state.pendingCount)
@@ -58,11 +59,11 @@ export default function NotificationsToggle({ userId }: NotificationsToggleProps
 
   const notificationsList = useQuery(
     api.notifications.list,
-    userId ? { userId } : "skip"
+    userId ? { now } : "skip"
   )
   const pendingList = useQuery(
     api.notifications.listPending,
-    userId ? { userId } : "skip"
+    userId ? { now } : "skip"
   )
 
   const acceptInviteMutation = useMutation(api.notifications.acceptInvite)
@@ -92,7 +93,7 @@ export default function NotificationsToggle({ userId }: NotificationsToggleProps
       toast.success("Invite accepted!")
 
       setOpen(false)
-      navigate({ to: "/studio", search: { project: projectId } })
+      navigate({ to: "/studio", search: { projectId } })
     } catch (error) {
       toast.error("Failed to accept invite")
       console.error(error)

@@ -17,9 +17,11 @@ import { usePlayheadStore } from "@/lib/playhead-store";
 import { useTimelineDurationStore } from "@/lib/timeline-duration-store";
 import { useLocalTimelineStore } from "@/lib/local-timeline-store";
 import { useVideoOptionsStore } from "@/lib/video-options-store";
-import { isValidDuration, resolveLayoutDurationSec } from "@/lib/video-metadata";
+import {
+	isValidDuration,
+	resolveLayoutDurationSec,
+} from "@/lib/video-metadata";
 import { getSessionMode } from "@/lib/session-mode";
-import { seekPreviewVideo } from "@/lib/seek-preview";
 import { useVideoPlayerStore } from "@/lib/video-player-store";
 import { useAuth } from "@clerk/tanstack-react-start";
 import { convexQuery } from "@convex-dev/react-query";
@@ -33,8 +35,12 @@ import { toast } from "sonner";
 export const Route = createFileRoute("/studio")({
 	ssr: false,
 	validateSearch: (search: Record<string, unknown>) => {
+		const fromProjectId =
+			typeof search.projectId === "string" ? search.projectId : undefined;
+		const fromLegacyProject =
+			typeof search.project === "string" ? search.project : undefined;
 		return {
-			projectId: (search.projectId as string) || undefined,
+			projectId: fromProjectId || fromLegacyProject || undefined,
 		};
 	},
 	loader: async (opts) => {
@@ -162,8 +168,8 @@ function Studio() {
 	const { playheadMs, isPlaying, setPlayheadMs, setIsPlaying } =
 		usePlayheadStore();
 	const { videoRef } = useVideoPlayer(videoSrc);
-	const { computeActiveBlock, activeVideoBlock, playbackEndMs } =
-		useCompositionStore();
+	const computeActiveBlock = useCompositionStore((s) => s.computeActiveBlock);
+	const playbackEndMs = useCompositionStore((s) => s.playbackEndMs);
 	const { getEffectiveDuration } = useTimelineDurationStore();
 
 	// derive current time in seconds for display
@@ -191,8 +197,6 @@ function Studio() {
 	// ensure composition compiler stays in sync even when not in edit mode
 	const timelineBlocks = useTimelineBlocks(
 		projectId as Id<"projects"> | null,
-		timelineDuration,
-		currentTime,
 		selectedBlock,
 		setSelectedBlock,
 		handleVideoBlockDelete,
@@ -206,13 +210,10 @@ function Studio() {
 		);
 	}, [playbackEndMs, rawVideoDuration, timelineBlocks.blocks]);
 
-	const handleSetCurrentTime = useCallback(
-		(time: number) => {
-			if (usePlayheadStore.getState().isPlaying) {
-				setIsPlaying(false);
-			}
-
-			const timeMs = time * 1000;
+	// the video player follows the playhead: it re-seeks while paused and
+	// navigates (seek + keep playing) while playing
+	const handleSeek = useCallback(
+		(timeMs: number) => {
 			const endMs =
 				useCompositionStore.getState().playbackEndMs ||
 				layoutTimelineDuration * 1000;
@@ -221,15 +222,16 @@ function Studio() {
 
 			setPlayheadMs(clampedMs, "scrub");
 			computeActiveBlock(clampedMs);
-			seekPreviewVideo(videoRef.current, clampedMs);
 		},
-		[
-			layoutTimelineDuration,
-			setPlayheadMs,
-			setIsPlaying,
-			computeActiveBlock,
-			videoRef,
-		],
+		[layoutTimelineDuration, setPlayheadMs, computeActiveBlock],
+	);
+
+	const handlePreviewBarSeek = useCallback(
+		(time: number) => {
+			setIsPlaying(false);
+			handleSeek(time * 1000);
+		},
+		[setIsPlaying, handleSeek],
 	);
 
 	// broadcast presence to other users
@@ -249,11 +251,6 @@ function Studio() {
 		videoRef,
 		enabled: !!currentUser,
 	});
-
-	// Update composition store when playhead changes
-	useEffect(() => {
-		computeActiveBlock(playheadMs);
-	}, [playheadMs, computeActiveBlock]);
 
 	const aspectRatio = useVideoOptionsStore((state) => state.aspectRatio);
 	const editorMode = useVideoOptionsStore((state) => state.editorMode);
@@ -315,16 +312,10 @@ function Studio() {
 					<div className="border-t border-border bg-card">
 						{editorMode === "edit" ? (
 							<TimelineEditor
-								blocks={timelineBlocks.blocks}
-								timelineDuration={layoutTimelineDuration}
-								blockHandlers={timelineBlocks}
-								currentTime={currentTime}
-								setCurrentTime={handleSetCurrentTime}
-								isPlaying={isPlaying}
-								setIsPlaying={setIsPlaying}
+								timeline={timelineBlocks}
 								selectedBlock={selectedBlock}
 								setSelectedBlock={setSelectedBlock}
-								activeVideoBlockId={activeVideoBlock?.blockId ?? null}
+								onSeek={handleSeek}
 							/>
 						) : (
 							<PreviewTimelineBar
@@ -332,7 +323,7 @@ function Studio() {
 								timelineDuration={layoutTimelineDuration}
 								currentTime={currentTime}
 								isPlaying={isPlaying}
-								onSetCurrentTime={handleSetCurrentTime}
+								onSetCurrentTime={handlePreviewBarSeek}
 								onSetIsPlaying={setIsPlaying}
 								onOpenEditor={() => setEditorMode("edit")}
 							/>

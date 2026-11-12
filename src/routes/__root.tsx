@@ -2,7 +2,7 @@ import { AutumnProviderComponent } from "@/components/autumn/autumn-provider";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { useEnsureUser } from "@/lib/hooks/use-ensure-user";
-import { useAuth as useClerkAuth } from "@clerk/clerk-react";
+import { useAuth as useClerkAuth } from "@clerk/react";
 import { ClerkProvider } from "@clerk/tanstack-react-start";
 import { auth } from "@clerk/tanstack-react-start/server";
 import { ConvexQueryClient } from "@convex-dev/react-query";
@@ -91,7 +91,7 @@ export const Route = createRootRouteWithContext<{
 					getResetKey={() => 'reset'}
 					onCatch={(error) => console.error(error)}
 				>
-					<div>Error: {props.error.message}</div>
+					<div>Error: {props.error instanceof Error ? props.error.message : "Something went wrong"}</div>
 				</CatchBoundary>
 			</RootDocument>
 		)

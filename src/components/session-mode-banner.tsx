@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import type { SessionMode } from "@/lib/session-mode";
 import { cn } from "@/lib/utils";
 import { Cloud, CloudOff, X } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
 const DISMISS_STORAGE_PREFIX = "session-mode-banner-dismissed";
@@ -49,11 +50,6 @@ export default function SessionModeBanner({
 		setDismissed(true);
 	};
 
-	// Guest sign-in lives in the navbar — no banner needed.
-	if (sessionMode === "guest-local") {
-		return null;
-	}
-
 	if (sessionMode === "cloud-synced" && dismissed) {
 		return null;
 	}
@@ -74,7 +70,18 @@ export default function SessionModeBanner({
 					<CloudOff className="size-3.5 shrink-0 text-muted-foreground" />
 				)}
 				<p className="text-xs text-muted-foreground">
-					{sessionMode === "signed-in-local" ? (
+					{sessionMode === "guest-local" ? (
+						<>
+							Editing locally —{" "}
+							<Link
+								to="/sign-in/$"
+								className="font-medium text-foreground underline-offset-4 hover:underline"
+							>
+								sign in
+							</Link>{" "}
+							to save.
+						</>
+					) : sessionMode === "signed-in-local" ? (
 						<>
 							Local session — changes won&apos;t sync to cloud.
 							{onEnableCloud ? (

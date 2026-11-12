@@ -1,5 +1,13 @@
 import { X } from "lucide-react"
-import { ReactNode } from "react"
+import type { ReactNode } from "react"
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { cn } from "@/lib/utils"
 
 interface ModalProps {
   isOpen: boolean
@@ -10,35 +18,60 @@ interface ModalProps {
   maxWidth?: string
 }
 
-export default function Modal({ isOpen, onClose, title, children, footer, maxWidth = "max-w-md" }: ModalProps) {
-  if (!isOpen) return null
+const maxWidthClass = (maxWidth: string) => {
+  switch (maxWidth) {
+    case "max-w-sm":
+      return "max-w-sm sm:max-w-sm"
+    case "max-w-md":
+      return "max-w-md sm:max-w-md"
+    case "max-w-lg":
+      return "max-w-lg sm:max-w-lg"
+    case "max-w-xl":
+      return "max-w-xl sm:max-w-xl"
+    default:
+      return cn(maxWidth, "sm:max-w-md")
+  }
+}
 
+export default function Modal({
+  isOpen,
+  onClose,
+  title,
+  children,
+  footer,
+  maxWidth = "max-w-md",
+}: ModalProps) {
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className={`bg-popover border border-border rounded-lg w-full ${maxWidth} shadow-2xl`}>
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-          <h2 className="font-semibold text-foreground">{title}</h2>
+    <Dialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose()
+      }}
+    >
+      <DialogContent
+        showCloseButton={false}
+        className={cn("gap-0 overflow-hidden p-0", maxWidthClass(maxWidth))}
+      >
+        <DialogHeader className="flex flex-row items-center justify-between space-y-0 border-b border-border px-6 py-4 text-left">
+          <DialogTitle className="font-semibold text-foreground">{title}</DialogTitle>
           <button
+            type="button"
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground transition-colors"
+            className="text-muted-foreground transition-colors hover:text-foreground"
+            aria-label="Close"
           >
             <X size={20} />
           </button>
-        </div>
+        </DialogHeader>
 
-        {/* Content */}
-        <div className="p-6">
-          {children}
-        </div>
+        <div className="p-6">{children}</div>
 
-        {/* Footer */}
-        {footer && (
-          <div className="px-6 py-4 border-t border-border bg-muted">
-            {footer}
-          </div>
-        )}
-      </div>
-    </div>
+        {footer ? (
+          <DialogFooter className="border-t border-border bg-muted px-6 py-4 sm:justify-stretch">
+            <div className="w-full">{footer}</div>
+          </DialogFooter>
+        ) : null}
+      </DialogContent>
+    </Dialog>
   )
 }

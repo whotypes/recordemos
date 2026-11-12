@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { GradientBackground } from "@/components/ui/sign-in";
 import { cn } from "@/lib/utils";
-import { SignedIn, SignedOut, useAuth, useClerk, useUser } from "@clerk/tanstack-react-start";
+import { Show, useAuth, useClerk, useUser } from "@clerk/tanstack-react-start";
 import { convexQuery } from "@convex-dev/react-query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
@@ -97,10 +97,28 @@ function Home() {
 			} finally {
 				setIsCreating(false);
 			}
-		} else {
-			setCreateModalOpen(true);
+			return;
 		}
+
+		const firstProject = projects[0];
+		if (!firstProject) {
+			setCreateModalOpen(true);
+			return;
+		}
+
+		navigate({
+			to: "/studio",
+			search: { projectId: firstProject._id },
+		});
 	};
+
+	const projects = Array.isArray(convexProjects) ? convexProjects : [];
+	const hasProjects = projects.length > 0;
+	const signedInPrimaryLabel = isCreating
+		? "Creating..."
+		: hasProjects
+			? "Open Studio"
+			: "New Project";
 
 	const handleCreateProjectSubmit = async (name: string) => {
 		if (!user || isCreating) return;
@@ -153,7 +171,7 @@ function Home() {
 				</Link>
 				<div className="flex items-center gap-4">
 					<ThemeToggle />
-					<SignedIn>
+					<Show when="signed-in">
 						{user && (
 							<DropdownMenu>
 								<DropdownMenuTrigger asChild>
@@ -188,10 +206,16 @@ function Home() {
 									<DropdownMenuItem asChild>
 										<button
 											type="button"
-											onClick={handleGetStarted}
+											onClick={() => {
+												if (hasProjects) {
+													setCreateModalOpen(true);
+												} else {
+													void handleGetStarted();
+												}
+											}}
 											className="w-full cursor-pointer text-left"
 										>
-											Studio
+											New Project
 										</button>
 									</DropdownMenuItem>
 									<DropdownMenuItem onClick={handleSignOut} className="cursor-pointer">
@@ -200,30 +224,30 @@ function Home() {
 								</DropdownMenuContent>
 							</DropdownMenu>
 						)}
-					</SignedIn>
-					<SignedOut>
+					</Show>
+					<Show when="signed-out">
 						<Link
 							to={"/sign-in/$"}
 							className={buttonVariants({ size: "sm", variant: "outline" })}
 						>
 							Sign In
 						</Link>
-					</SignedOut>
-					<SignedIn>
+					</Show>
+					<Show when="signed-in">
 						<button
 							type="button"
 							onClick={handleGetStarted}
 							className={buttonVariants({ size: "sm" })}
 							disabled={isCreating || isProjectsLoading}
 						>
-							{isCreating ? "Creating..." : "Get Started"}
+							{signedInPrimaryLabel}
 						</button>
-					</SignedIn>
-					<SignedOut>
+					</Show>
+					<Show when="signed-out">
 						<Link to="/sign-in/$" className={buttonVariants({ size: "sm" })}>
 							Get Started
 						</Link>
-					</SignedOut>
+					</Show>
 				</div>
 			</div>
 			<div className="z-10 mx-auto flex w-full max-w-5xl flex-col gap-4 px-6">
@@ -246,24 +270,24 @@ function Home() {
 					</a>
 					<HeroTitle />
 					<div className="mt-2 flex w-full items-center justify-center gap-2">
-						<SignedIn>
+						<Show when="signed-in">
 							<button
 								type="button"
 								onClick={handleGetStarted}
 								className={cn(buttonVariants({ size: "sm" }), "hidden sm:flex")}
 								disabled={isCreating || isProjectsLoading}
 							>
-								{isCreating ? "Creating..." : "Get Started"}
+								{signedInPrimaryLabel}
 							</button>
-						</SignedIn>
-						<SignedOut>
+						</Show>
+						<Show when="signed-out">
 							<Link
 								to="/sign-in/$"
 								className={cn(buttonVariants({ size: "sm" }), "hidden sm:flex")}
 							>
 								Get Started
 							</Link>
-						</SignedOut>
+						</Show>
 						<Link
 							to="/manifesto"
 							className={cn(
